@@ -1,4 +1,4 @@
-# PG_MAJOR (15-18) picks the PostgreSQL major; SERVER_CPUS / CLIENT_CPUS set the
+# PG_MAJOR (15-19) picks the PostgreSQL major; SERVER_CPUS / CLIENT_CPUS set the
 # CPU quotas (keep them within the machine's CPU count, e.g. 2/2 on a 4-vCPU CI runner).
 services:
   pg:
