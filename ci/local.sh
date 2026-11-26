@@ -3,7 +3,7 @@
 # then builds and tests every PostgreSQL major with test/run.sh, and writes a
 # report to ci/results/<time>-<commit>/report.md.
 #
-#   ./ci/local.sh                 # PostgreSQL 15 16 17 18
+#   ./ci/local.sh                 # PostgreSQL 15 16 17 18 19
 #   ./ci/local.sh 17 18           # selected majors
 #   POST_STATUS=1 ./ci/local.sh   # also set a "local-ci" commit status on GitHub (gh CLI)
 #
@@ -13,7 +13,7 @@ set -uo pipefail
 export MSYS_NO_PATHCONV=1   # keep container paths intact under Git Bash on Windows
 cd "$(dirname "$0")/.."
 
-MAJORS=${*:-15 16 17 18}
+MAJORS=${*:-15 16 17 18 19}
 export SERVER_CPUS=${SERVER_CPUS:-2} CLIENT_CPUS=${CLIENT_CPUS:-2}
 SHA=$(git rev-parse HEAD)
 SHORT=${SHA:0:7}

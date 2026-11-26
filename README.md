@@ -2,7 +2,7 @@
 
 **A Redis-style key/value cache inside PostgreSQL shared memory: no WAL, no MVCC bloat, enforced TTL.**
 
-> Status: **v0.1.0, an early release.** Tested on PostgreSQL 15–18. Not production ready yet; feedback welcome.
+> Status: **v0.1.0, an early release.** Supports PostgreSQL 15–19 when built from source. Not production ready yet; feedback welcome.
 
 ```bash
 docker run -d --name pg_kv -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/murat7ay/pg_kv:pg18
@@ -200,15 +200,15 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 ```bash
 docker compose build pg
 ./test/run.sh
-PG_MAJOR=16 ./test/run.sh     # any of 15, 16, 17, 18 (builds pg_kv:16 if missing)
+PG_MAJOR=16 ./test/run.sh     # any of 15, 16, 17, 18, 19 (builds pg_kv:16 if missing)
 ```
 
-CI (`.github/workflows/ci.yml`) runs the suite against PostgreSQL 15, 16, 17 and 18 on every push and pull request. Rust and cargo-pgrx are built once in a shared stage, and the matrix jobs reuse its layer cache.
+CI (`.github/workflows/ci.yml`) runs the suite against PostgreSQL 15 through 19 on every push and pull request. Rust and cargo-pgrx are built once in a shared stage, and the matrix jobs reuse its layer cache.
 
 The same pipeline runs locally with only Docker:
 
 ```bash
-./ci/local.sh                  # PostgreSQL 15-18
+./ci/local.sh                  # PostgreSQL 15-19
 ./ci/local.sh 18               # one major
 POST_STATUS=1 ./ci/local.sh    # also set a "local-ci" commit status on GitHub
 ```
@@ -292,7 +292,7 @@ pg_kv used the same 108 MB of preallocated shared memory before, during and afte
 - **Fixed-size slots waste memory** on small values. 200k entries × (128 B key + 256 B value) uses 108 MB. Variable-size storage (slab classes) is next.
 - **Values are text only.** `bytea` and `jsonb` overloads are missing.
 - **Requires `shared_preload_libraries`.** A no-preload mode built on PG17's DSM registry is possible.
-- **Tested on PostgreSQL 15, 16, 17 and 18** (CI matrix). PostgreSQL 19 is not covered yet; it changes some shared-memory and index-AM APIs.
+- **Supported PostgreSQL versions:** 15 through 19 (CI matrix).
 - **One lock for all sorted sets.** Sorted-set writes are serialized; reads run in parallel. Striping the pool per set is the next step if contention shows up.
 - **No benchmarks yet for rate limiting and sorted sets.** These also still need a fair Linux benchmark against Redis.
 
