@@ -1,0 +1,24 @@
+#19 4.106 running 22 tests
+#19 4.106 test tests::pg_bytea_is_binary_safe_and_kinds_are_strict ...        Using PgConfig("pg16") and `pg_config` from /usr/lib/postgresql/16/bin/pg_config
+#19 14.82 test tests::pg_element_pool_full_is_a_clean_error ... ok
+#19 14.83 test tests::pg_element_pool_nodes_are_freed_when_a_sorted_set_is_evicted ... ok
+#19 14.85 test tests::pg_element_pool_reclaims_nodes_on_every_removal_path ... ok
+#19 14.87 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ... ok
+#19 14.93 test tests::pg_force_unlock_breaks_any_lock ... ok
+#19 14.94 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#19 15.01 test tests::pg_hash_basics_and_errors ... ok
+#19 15.01 test tests::pg_hash_pool_reclamation_and_exhaustion ... ok
+#19 15.05 test tests::pg_jsonb_keeps_jsonb_semantics ... ok
+#19 15.06 test tests::pg_lock_argument_validation ... ok
+#19 15.07 test tests::pg_lock_functions_reject_other_kinds ... ok
+#19 15.08 test tests::pg_lock_is_not_transactional ... ok
+#19 15.09 test tests::pg_lock_lifecycle ... ok
+#19 15.09 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#19 15.13 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#19 15.14 test tests::pg_set_basics_and_errors ... ok
+#19 15.14 test tests::pg_set_nx_and_set_xx ... ok
+#19 15.15 test tests::pg_set_nx_on_expired_key ... ok
+#19 15.21 test tests::pg_set_pool_reclamation_and_exhaustion ... ok
+#19 15.25 test tests::pg_stats_by_type_matches_stats ... ok
+#19 15.26 test tests::pg_stats_report_locks ... ok
+#19 15.27 test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.16s

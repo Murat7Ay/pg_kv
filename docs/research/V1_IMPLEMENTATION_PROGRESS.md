@@ -20,7 +20,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 2 Hash | `feat/hash-data-type` | yes | yes | yes | yes (4621f8e) | yes | **no** (awaiting authorization) | no |
 | 3 Set | `feat/set-data-type` | yes | yes | yes | yes (f9d17fc) | yes | **no** (awaiting authorization) | no |
 | 4 bytea/jsonb | `feat/binary-json-values` | yes | yes | yes | yes (752e34f) | yes | **no** (awaiting authorization) | no |
-| 5 observability | `feat/observability` | in progress | | | | | | |
+| 5 observability | `feat/observability` | yes | yes | yes | yes (fe889ce) | yes | **no** (awaiting authorization) | no |
 | V verify-global | — | no | | | | | | |
 | 6A–6F probabilistic | — | no (D6 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
@@ -161,6 +161,23 @@ Evidence: [`evidence/20261207-001607-752e34f/`](evidence/20261207-001607-752e34f
 
 All pgbench runs (now including readers racing kind-changing bytea/jsonb
 writers): 0 failed transactions.
+
+### PR 5 observability, commit fe889ce — `./ci/local.sh 15 16 17 18`, 2026-12-07
+
+Evidence: [`evidence/20261207-002932-fe889ce/`](evidence/20261207-002932-fe889ce/).
+
+| Major | Server | SQL suite (stats.sql incl.) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | Build warnings |
+|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 22/22 | 14 / 0 | 145 250 / 0 | 1000 | 0 | 0 |
+| 16 | 16.16 | pass | 22/22 | 13 / 0 | 139 563 / 0 | 1000 | 0 | 0 |
+| 17 | 17.12 | pass | 22/22 | 14 / 0 | 147 586 / 0 | 1000 | 0 | 0 |
+| 18 | 18.7 | pass | 22/22 ¹ | 15 / 0 | 123 491 / 0 | 1000 | 0 | 0 |
+
+¹ Docker layer cache hit; the identical-`src/` run is `pgrx-test-pg18-source-run.log` (22/22).
+
+All pgbench runs: 0 failed transactions. Not tested end to end: scraping with a
+running `postgres_exporter` (the queries in its YAML are executed verbatim by
+`test/stats.sql`, but the exporter image was not run).
 
 ## Technical debt
 
