@@ -9,7 +9,7 @@
 //! Members are ordered by (score, member bytes), the same tie-break as Redis.
 //! Everything that touches nodes or the index needs the sorted-set LWLock.
 
-use crate::store::{hash_parts, raise, KvError, Kv, Slot};
+use crate::store::{raise, KvError, Kv, Slot};
 use pgrx::PgSqlErrorCode;
 use std::cmp::Ordering;
 use std::mem::size_of;
@@ -57,11 +57,12 @@ impl ZsetVal {
     }
 }
 
-fn member_hash(zid: u64, member: &[u8]) -> u64 {
-    hash_parts(&[&zid.to_le_bytes(), member])
-}
 
 impl Kv {
+    fn member_hash(&self, zid: u64, member: &[u8]) -> u64 {
+        self.hash_parts(&[&zid.to_le_bytes(), member])
+    }
+
     pub(crate) unsafe fn zset_init(&self) {
         let zh = self.zhdr;
         (*zh).rng = 0x9e37_79b9_7f4a_7c15;
@@ -118,9 +119,10 @@ impl Kv {
         std::slice::from_raw_parts((nd as *const u8).add(size_of::<Node>()), (*nd).member_len as usize)
     }
 
-    pub unsafe fn zmember_string(&self, n: u32) -> String {
-        // Members only ever come from text arguments.
-        String::from_utf8_unchecked(self.member_of(n).to_vec())
+    /// The member as text. Members come from text arguments, but the keyspace is
+    /// shared by every database of the cluster, so the bytes are validated.
+    pub unsafe fn zmember_string(&self, n: u32) -> Result<String, KvError> {
+        String::from_utf8(self.member_of(n).to_vec()).map_err(|_| KvError::BadEncoding)
     }
 
     pub unsafe fn zscore_of(&self, n: u32) -> f64 {
@@ -346,7 +348,7 @@ impl Kv {
     // ---- sorted-set operations (sorted-set lock held) ----
 
     pub unsafe fn zset_find(&self, zv: &ZsetVal, member: &[u8]) -> Option<u32> {
-        self.zidx_find(zv.zid, member_hash(zv.zid, member), member).map(|(_, n)| n)
+        self.zidx_find(zv.zid, self.member_hash(zv.zid, member), member).map(|(_, n)| n)
     }
 
     /// Adds `member` with score `f(None)`, or changes its score to `f(Some(old))`.
@@ -357,7 +359,7 @@ impl Kv {
         member: &[u8],
         f: impl FnOnce(Option<f64>) -> f64,
     ) -> Result<(bool, f64), KvError> {
-        let hash = member_hash(zv.zid, member);
+        let hash = self.member_hash(zv.zid, member);
         match self.zidx_find(zv.zid, hash, member) {
             Some((_, n)) => {
                 let old = (*self.node(n)).score;
@@ -393,7 +395,7 @@ impl Kv {
 
     /// Removes `member`; returns false if it was not there. Needs the exclusive lock.
     pub unsafe fn zset_remove(&self, zv: &mut ZsetVal, member: &[u8]) -> bool {
-        let hash = member_hash(zv.zid, member);
+        let hash = self.member_hash(zv.zid, member);
         let Some((pos, n)) = self.zidx_find(zv.zid, hash, member) else {
             return false;
         };
@@ -462,7 +464,7 @@ impl Kv {
             if prev != NIL && self.zcmp(prev, (*nd).score, self.member_of(n)) != Ordering::Less {
                 return Err(format!("node {n} is out of order"));
             }
-            if (*nd).hash != member_hash(zv.zid, self.member_of(n))
+            if (*nd).hash != self.member_hash(zv.zid, self.member_of(n))
                 || self.zidx_find(zv.zid, (*nd).hash, self.member_of(n)).map(|(_, m)| m) != Some(n)
             {
                 return Err(format!("node {n} is not reachable through the member index"));

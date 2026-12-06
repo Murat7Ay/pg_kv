@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use lock::SetCond;
 use store::{
-    as_bytes, hash_key, is_expired, raise, Geometry, Kv, KvError, EMPTY, KIND_BUCKET, KIND_LOCK, KIND_MAX,
+    as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, EMPTY, KIND_BUCKET, KIND_LOCK, KIND_MAX,
     KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
@@ -72,7 +72,7 @@ fn kv() -> Kv {
 }
 
 fn now() -> i64 {
-    unsafe { pg_sys::GetCurrentTimestamp() }
+    clock()
 }
 
 fn interval_to_micros(ttl: &Interval) -> i64 {
@@ -91,7 +91,7 @@ fn zset_read<R>(key: &str, f: impl FnOnce(&Kv, &ZsetVal) -> R) -> Option<R> {
     if key.len() > kv.g.key_max {
         return None;
     }
-    let hash = hash_key(key);
+    let hash = kv.hash_key(key);
     let shard = kv.shard_of(hash);
     let now = now();
     let result: Result<Option<R>, KvError> = {
@@ -123,7 +123,7 @@ fn zset_upsert(key: &str, member: &str, f: impl FnOnce(Option<f64>) -> f64) -> (
     let (key, member) = (key.as_bytes(), member.as_bytes());
     kv.check_sizes(key, None);
     kv.check_member(member);
-    let hash = hash_key(key);
+    let hash = kv.hash_key(key);
     let shard = kv.shard_of(hash);
     let now = now();
     let result: Result<(bool, f64), KvError> = {
@@ -186,7 +186,7 @@ fn rate_limit_core(key: &str, capacity: i32, per: Interval, cost: i32) -> bucket
     let kv = kv();
     let key = key.as_bytes();
     kv.check_sizes(key, None);
-    let hash = hash_key(key);
+    let hash = kv.hash_key(key);
     let shard = kv.shard_of(hash);
     let now = now();
     let rate_per_us = capacity as f64 / per_us as f64;
@@ -205,7 +205,7 @@ fn micros_to_ms(us: i64) -> i64 {
 /// lock is held, and raises any `KvError` once the lock is released.
 fn with_key_locked<R>(key: &[u8], f: impl FnOnce(&Kv, u32, u64, i64) -> Result<R, KvError>) -> R {
     let kv = kv();
-    let hash = hash_key(key);
+    let hash = kv.hash_key(key);
     let shard = kv.shard_of(hash);
     let result = {
         let _g = kv.lock(shard, true);
@@ -255,7 +255,7 @@ mod kv {
             None => 0,
             Some(ttl) => now.saturating_add(interval_to_micros(&ttl)),
         };
-        let hash = hash_key(key);
+        let hash = kv.hash_key(key);
         let shard = kv.shard_of(hash);
         let result = {
             let _g = kv.lock(shard, true);
@@ -273,7 +273,7 @@ mod kv {
         if key.len() > kv.g.key_max {
             return None;
         }
-        let hash = hash_key(key);
+        let hash = kv.hash_key(key);
         let shard = kv.shard_of(hash);
         let now = now();
         let result: Result<Option<String>, KvError> = {
@@ -286,9 +286,9 @@ mod kv {
                             Err(KvError::WrongType)
                         } else {
                             (*s).last_access.store(now, Relaxed);
-                            // String values and lock tokens only ever come from
-                            // text arguments or integers.
-                            Ok(Some(String::from_utf8_unchecked(kv.val_of(s).to_vec())))
+                            // Values come from text arguments, but the keyspace is
+                            // shared by every database of the cluster: validate.
+                            String::from_utf8(kv.val_of(s).to_vec()).map(Some).map_err(|_| KvError::BadEncoding)
                         }
                     }
                     _ => Ok(None),
@@ -314,7 +314,7 @@ mod kv {
         let kv = super::kv();
         let key = key.as_bytes();
         kv.check_sizes(key, None);
-        let hash = hash_key(key);
+        let hash = kv.hash_key(key);
         let shard = kv.shard_of(hash);
         let now = now();
         let result: Result<i64, KvError> = {
@@ -465,7 +465,7 @@ mod kv {
         if key.len() > kv.g.key_max {
             return -2;
         }
-        let hash = hash_key(key);
+        let hash = kv.hash_key(key);
         let shard = kv.shard_of(hash);
         let now = now();
         let _g = kv.lock(shard, false);
@@ -500,7 +500,7 @@ mod kv {
             None => 0,
             Some(ttl) => now.saturating_add(interval_to_micros(&ttl)),
         };
-        let hash = hash_key(key);
+        let hash = kv.hash_key(key);
         let shard = kv.shard_of(hash);
         let result = {
             let _g = kv.lock(shard, true);
@@ -632,11 +632,15 @@ mod kv {
                 if node == zset::NIL {
                     break;
                 }
-                rows.push((r, kv.zmember_string(node), kv.zscore_of(node)));
+                match kv.zmember_string(node) {
+                    Ok(m) => rows.push((r, m, kv.zscore_of(node))),
+                    Err(e) => return Err(e),
+                }
             }
-            rows
+            Ok(rows)
         })
-        .unwrap_or_default();
+        .unwrap_or(Ok(Vec::new()))
+        .unwrap_or_else(|e| e.raise());
         TableIterator::new(rows)
     }
 
@@ -648,7 +652,7 @@ mod kv {
         if key.len() > kv.g.key_max {
             return false;
         }
-        let hash = hash_key(key);
+        let hash = kv.hash_key(key);
         let shard = kv.shard_of(hash);
         let now = now();
         let result: Result<bool, KvError> = {
@@ -739,6 +743,7 @@ $$;
                 let _g = kv.lock(shard, false);
                 unsafe {
                     let (mut live, mut with_ttl, mut locks) = (0u32, 0u32, 0u32);
+                    let mut lock_min = i64::MAX;
                     let mut problem = None;
                     for i in 0..kv.g.slots_per_shard {
                         let s = kv.slot(shard, i);
@@ -756,6 +761,7 @@ $$;
                         }
                         if (*s).kind == KIND_LOCK {
                             locks += 1;
+                            lock_min = lock_min.min((*s).expire_at);
                             if (*s).expire_at == 0 || (*s).val_len == 0 {
                                 problem = Some(format!("slot {i} holds a lock without a TTL or token"));
                                 break;
@@ -777,7 +783,7 @@ $$;
                         if (*s).expire_at != 0 {
                             with_ttl += 1;
                         }
-                        if kv.shard_of((*s).hash) != shard || hash_key(kv.key_of(s)) != (*s).hash {
+                        if kv.shard_of((*s).hash) != shard || kv.hash_key(kv.key_of(s)) != (*s).hash {
                             problem = Some(format!("slot {i} holds a key hashed to another shard"));
                             break;
                         }
@@ -801,6 +807,14 @@ $$;
                             format!(
                                 "count {}/{}, ttl_count {}/{} and locks {}/{} (stored/actual)",
                                 (*sh).count, live, (*sh).ttl_count, with_ttl, (*sh).locks, locks
+                            )
+                        })
+                    })
+                    .or_else(|| {
+                        ((*sh).lock_min_expire > lock_min).then(|| {
+                            format!(
+                                "lock_min_expire {} is later than the earliest lock expiry {lock_min}",
+                                (*sh).lock_min_expire
                             )
                         })
                     })
@@ -926,8 +940,19 @@ pub extern "C-unwind" fn pg_kv_sweeper_main(_arg: pg_sys::Datum) {
         }
         let now = now();
         for shard in 0..kv.g.nshards {
-            let _g = kv.lock(shard, true);
-            unsafe { kv.purge_expired(shard, now) };
+            // In chunks, releasing the shard lock in between, so a sweep never
+            // stalls a large shard's readers and writers for a whole scan.
+            let mut start = 0;
+            loop {
+                let next = {
+                    let _g = kv.lock(shard, true);
+                    unsafe { kv.purge_expired_chunk(shard, now, start, store::SWEEP_CHUNK) }
+                };
+                if next == 0 {
+                    break;
+                }
+                start = next;
+            }
         }
     }
 }

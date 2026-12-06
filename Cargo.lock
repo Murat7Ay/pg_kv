@@ -970,8 +970,10 @@ dependencies = [
 name = "pg_kv"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pgrx",
  "pgrx-tests",
+ "siphasher",
 ]
 
 [[package]]

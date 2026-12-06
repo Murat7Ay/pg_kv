@@ -187,13 +187,19 @@ builder.Services.AddRateLimiter(o => o
 ## How it works
 
 - **Shared memory** is sized at server start.
-  - Keys: `max_entries × (max_key_bytes + max_value_bytes + 40 B)`.
-  - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B)`.
+  - Keys: `max_entries × 4/3 × (max_key_bytes + max_value_bytes + 40 B)`. The 4/3 is the hash table's headroom, since shards stay at most 75 % full. With the defaults that is about 60 MB.
+  - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B + 4/3 × 4 B)`, about 12 MB with the defaults.
+  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure.
 - **Sharding:** the key table is split into `pg_kv.shards` shards (default 64), each with its own LWLock. Reads take a shared lock and writes an exclusive one, on that shard only.
 - **Hash table per shard:** open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each shard stays at most about 75% full.
+- **Hashing:** keys and sorted-set members are hashed with SipHash-1-3, keyed with a random seed drawn at server start. Clients cannot precompute keys that collide into one shard or probe run (hash flooding).
 - **TTL is enforced on read:** an expired key is never returned.
+- **TTL clock:** TTLs run on the monotonic boot clock (`CLOCK_BOOTTIME` on Linux), not the wall clock. Changing the system time or an NTP step does not shorten or extend them. The clock keeps counting while the machine is suspended.
 - **Expired-entry cleanup:** the `pg_kv sweeper` background worker reclaims expired entries every `pg_kv.sweep_interval_ms`, even if nobody reads them. That includes idle rate-limit buckets and whole sorted sets.
-- **Eviction:** when a shard is full, expired entries are purged first. If it is still full, pg_kv uses sampled LRU like Redis' `maxmemory-samples`: it evicts the least recently used of 16 sampled entries. An evicted sorted set returns its members to the pool.
+  - It scans 1024 slots per shard-lock acquisition and releases the lock in between, so a sweep over a large shard never blocks that shard for long.
+- **Eviction:** when a shard is full, pg_kv samples 16 entries, like Redis' `maxmemory-samples`. If a sampled entry has expired, it is reclaimed. Otherwise the least recently used sampled entry that is not a lock is evicted. An evicted sorted set returns its members to the pool.
+  - Making room costs a handful of slots, not a scan of the shard, even when the shard is full of entries with TTLs.
+  - Expired entries the sample misses are left for the sweeper.
 - **Sorted sets:**
   - The key's slot stores a small header.
   - Members live in a shared node pool, organised as a treap with subtree sizes, so insert, delete, rank and select-by-rank are all O(log n).
@@ -368,7 +374,8 @@ pg_kv used the same 108 MB of preallocated shared memory before, during and afte
 
 ## Known limitations / next steps
 
-- **Fixed-size slots waste memory** on small values. 200k entries × (128 B key + 256 B value) uses 108 MB. Variable-size storage (slab classes) is next.
+- **Fixed-size slots waste memory** on small values. 200k entries × (128 B key + 256 B value) uses 108 MB. Variable-size storage (slab classes) is planned after v1.0.
+- **UTF-8 only.** The keyspace is shared by every database of the cluster and stores text as UTF-8 bytes. A key, value, member or token that is not valid UTF-8 (possible only in a `SQL_ASCII` or other non-UTF-8 database) is refused before anything is stored, with SQLSTATE `XX000` raised by pgrx while decoding the argument. Valid UTF-8 bytes written from a non-UTF-8 database are stored unchanged and read back as UTF-8.
 - **Values are text only.** `bytea` and `jsonb` overloads are missing.
 - **Requires `shared_preload_libraries`.** A no-preload mode built on PG17's DSM registry is possible.
 - **Tested on PostgreSQL 15, 16, 17 and 18** (CI matrix). PostgreSQL 19 is not covered yet; it changes some shared-memory and index-AM APIs.

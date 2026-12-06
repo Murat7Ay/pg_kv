@@ -15,9 +15,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use crate::zset::{Node, ZHeader};
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0003;
+pub const MAGIC: u64 = 0x7067_6b76_0000_0004;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
+/// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
+/// shard's exclusive lock for a whole large shard.
+pub const SWEEP_CHUNK: u32 = 1024;
 
 pub const EMPTY: u32 = 0;
 pub const LIVE: u32 = 1;
@@ -37,6 +40,9 @@ pub const KIND_MAX: u32 = KIND_LOCK;
 #[repr(C)]
 pub struct Header {
     pub magic: u64,
+    /// SipHash keys for key and member hashing, drawn at segment creation so
+    /// clients cannot precompute colliding keys (hash flooding).
+    pub hash_seed: [u64; 2],
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub sets: AtomicU64,
@@ -57,6 +63,10 @@ pub struct Shard {
     /// Entries of KIND_LOCK, live or expired but not yet reclaimed. Kept at or
     /// below `Geometry::lock_cap_per_shard`.
     pub locks: u32,
+    /// Lower bound of the expiry of every lock in the shard (0 = unknown):
+    /// no lock can have expired before it, so a `kv.lock` at the quota skips
+    /// the full-shard purge until then.
+    pub lock_min_expire: i64,
 }
 
 /// Slot header; the key bytes follow it, then the value bytes at `key_max`.
@@ -67,7 +77,7 @@ pub struct Slot {
     pub val_len: u32,
     pub kind: u32,
     pub hash: u64,
-    /// Absolute expiry as a TimestampTz (microseconds since 2000-01-01); 0 = never.
+    /// Absolute expiry on the `clock()` timeline (microseconds); 0 = never.
     pub expire_at: i64,
     /// Last read or write. Readers update it under a shared lock, hence atomic.
     pub last_access: AtomicI64,
@@ -162,25 +172,23 @@ pub const fn align_up(n: usize, a: usize) -> usize {
     (n + a - 1) & !(a - 1)
 }
 
-/// FNV-1a over all parts, followed by the splitmix64 finalizer to spread FNV's
-/// weak low bits.
-pub fn hash_parts(parts: &[&[u8]]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in parts {
-        for &b in *part {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
-}
-
-pub fn hash_key(key: &[u8]) -> u64 {
-    hash_parts(&[key])
+/// The clock for TTLs, `last_access` and token buckets, in microseconds.
+///
+/// It is `CLOCK_BOOTTIME` on Linux (monotonic, and it keeps counting while the
+/// machine is suspended) and `CLOCK_MONOTONIC` elsewhere. Unlike the wall clock,
+/// NTP steps and manual clock changes cannot shorten or extend TTLs. Values are
+/// only comparable within one boot, which is enough: the shared segment does not
+/// outlive the postmaster.
+pub fn clock() -> i64 {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // clock_gettime cannot fail for a valid clock id and pointer.
+    unsafe { libc::clock_gettime(CLOCK, &mut ts) };
+    // Never 0, which means "no expiry" in a slot.
+    (ts.tv_sec as i64).saturating_mul(1_000_000).saturating_add(ts.tv_nsec as i64 / 1000).max(1)
 }
 
 /// The raw bytes of a plain-old-data value, for storing it in a slot.
@@ -214,6 +222,9 @@ pub enum KvError {
     LockQuota,
     /// A write without the token on a key that holds a live lock.
     Locked,
+    /// Stored text is not valid UTF-8 (written from a database with another
+    /// encoding; the keyspace is shared by the whole cluster).
+    BadEncoding,
     /// The shard is full and nothing in it can be evicted (should not happen:
     /// the lock quota keeps evictable entries in every full shard).
     ShardFull,
@@ -248,6 +259,11 @@ impl KvError {
                 "pg_kv: key holds a lock; only kv.unlock or kv.extend with its token can change it",
                 Some("Wait for the lock to expire, release it with its token, or as the extension owner use kv.force_unlock()."),
             ),
+            KvError::BadEncoding => raise(
+                ERRCODE_CHARACTER_NOT_IN_REPERTOIRE,
+                "pg_kv: stored text is not valid UTF-8",
+                Some("pg_kv is shared by every database of the cluster; use UTF-8 databases only."),
+            ),
             KvError::ShardFull => raise(
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 "pg_kv: no room for a new key: nothing in its shard can be evicted",
@@ -277,6 +293,8 @@ impl Drop for LockGuard {
 #[derive(Clone, Copy)]
 pub struct Kv {
     pub g: Geometry,
+    /// Copy of `Header::hash_seed`, fixed once the segment is created.
+    seed: [u64; 2],
     pub hdr: *mut Header,
     pub(crate) shards: *mut Shard,
     pub(crate) slots: *mut u8,
@@ -289,8 +307,9 @@ pub struct Kv {
 impl Kv {
     /// Builds the view over the mapped segment, initializing it when `fresh`.
     pub unsafe fn attach(g: Geometry, base: *mut u8, locks: *mut pg_sys::LWLockPadded, fresh: bool) -> Kv {
-        let kv = Kv {
+        let mut kv = Kv {
             g,
+            seed: [0; 2],
             hdr: base.cast(),
             shards: base.add(g.shards_off).cast(),
             slots: base.add(g.slots_off),
@@ -302,9 +321,35 @@ impl Kv {
         if fresh {
             ptr::write_bytes(base, 0, g.total);
             (*kv.hdr).magic = MAGIC;
+            let mut seed = [0u8; 16];
+            if !pg_sys::pg_strong_random(seed.as_mut_ptr().cast(), seed.len()) {
+                // No strong randomness: fall back to the clock and pid. Weaker
+                // against flooding, still correct.
+                seed[..8].copy_from_slice(&clock().to_le_bytes());
+                seed[8..].copy_from_slice(&(std::process::id() as u64).to_le_bytes());
+            }
+            (*kv.hdr).hash_seed = [
+                u64::from_le_bytes(seed[..8].try_into().unwrap_or_default()),
+                u64::from_le_bytes(seed[8..].try_into().unwrap_or_default()),
+            ];
             kv.zset_init();
         }
+        kv.seed = (*kv.hdr).hash_seed;
         kv
+    }
+
+    /// SipHash-1-3 over all parts, keyed with the segment's random seed.
+    pub fn hash_parts(&self, parts: &[&[u8]]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = siphasher::sip::SipHasher13::new_with_keys(self.seed[0], self.seed[1]);
+        for part in parts {
+            h.write(part);
+        }
+        h.finish()
+    }
+
+    pub fn hash_key(&self, key: &[u8]) -> u64 {
+        self.hash_parts(&[key])
     }
 
     fn lock_n(&self, n: u32, exclusive: bool) -> LockGuard {
@@ -494,58 +539,112 @@ impl Kv {
         (*self.shard(shard)).count -= 1;
     }
 
-    /// Removes every expired entry of the shard. Needs the exclusive lock.
-    pub unsafe fn purge_expired(&self, shard: u32, now: i64) -> u64 {
+    /// Removes expired entries among the slots `start..start + count` and
+    /// returns (removed, where the next chunk starts, or 0 after the last slot;
+    /// the earliest expiry of the live locks seen). Entries shifted backwards
+    /// across a chunk boundary by deletions are caught by the next pass. Needs
+    /// the exclusive lock.
+    unsafe fn purge_range(&self, shard: u32, now: i64, start: u32, count: u32) -> (u64, u32, i64) {
+        let n = self.g.slots_per_shard;
+        let end = start.saturating_add(count).min(n);
         if (*self.shard(shard)).ttl_count == 0 {
-            return 0;
+            return (0, 0, i64::MAX);
         }
         let mut removed = 0;
-        let mut i = 0;
-        while i < self.g.slots_per_shard {
+        let mut lock_min = i64::MAX;
+        let mut i = start;
+        while i < end {
             let s = self.slot(shard, i);
             if (*s).state == LIVE && is_expired(s, now) {
                 // remove_at may shift a later entry into slot i, so re-check it.
                 self.remove_at(shard, i);
                 removed += 1;
             } else {
+                if (*s).state == LIVE && (*s).kind == KIND_LOCK {
+                    lock_min = lock_min.min((*s).expire_at);
+                }
                 i += 1;
             }
         }
         if removed > 0 {
             (*self.hdr).expired.fetch_add(removed, Relaxed);
         }
+        (removed, if end >= n { 0 } else { end }, lock_min)
+    }
+
+    /// One sweeper step: see `purge_range`. Returns where the next chunk starts.
+    pub unsafe fn purge_expired_chunk(&self, shard: u32, now: i64, start: u32, count: u32) -> u32 {
+        self.purge_range(shard, now, start, count).1
+    }
+
+    /// Removes every expired entry of the shard and records the earliest expiry
+    /// of the remaining locks. Needs the exclusive lock.
+    pub unsafe fn purge_expired(&self, shard: u32, now: i64) -> u64 {
+        let (removed, _, lock_min) = self.purge_range(shard, now, 0, self.g.slots_per_shard);
+        (*self.shard(shard)).lock_min_expire = lock_min;
         removed
     }
 
-    /// Sampled LRU: evict the least recently used of the next few live entries
-    /// that are not locks. Returns false when every live entry is a lock.
-    unsafe fn evict_one(&self, shard: u32) -> bool {
+    /// `kv.lock` at its shard's quota: reclaims expired entries, but only when a
+    /// lock of the shard may have expired, so repeated refusals do not rescan
+    /// the shard. Needs the exclusive lock.
+    pub unsafe fn purge_expired_locks_if_due(&self, shard: u32, now: i64) {
+        if now >= (*self.shard(shard)).lock_min_expire {
+            self.purge_expired(shard, now);
+        }
+    }
+
+    /// Counts a new or re-timed lock expiry in the shard's lower bound.
+    pub unsafe fn note_lock_expiry(&self, shard: u32, expire_at: i64) {
+        let sh = self.shard(shard);
+        (*sh).lock_min_expire = (*sh).lock_min_expire.min(expire_at);
+    }
+
+    /// Makes room for one entry, Redis style: samples up to `EVICTION_SAMPLES`
+    /// live entries from a rotating position. If one of them has expired it is
+    /// reclaimed (counted as expired); otherwise the least recently used sampled
+    /// entry that is not a lock is evicted. Costs O(samples), not O(shard).
+    /// Returns false when nothing could be removed (every sampled entry is a
+    /// live lock; the lock quota makes that impossible in a full shard).
+    unsafe fn evict_one(&self, shard: u32, now: i64) -> bool {
         let sh = self.shard(shard);
         let mut i = (*sh).hand % self.g.slots_per_shard;
         let mut victim: Option<(u32, i64)> = None;
+        let mut expired: Option<u32> = None;
         let mut sampled = 0;
         for _ in 0..self.g.slots_per_shard {
             let s = self.slot(shard, i);
-            if (*s).state == LIVE && (*s).kind != KIND_LOCK {
-                let t = (*s).last_access.load(Relaxed);
-                if victim.map_or(true, |(_, vt)| t < vt) {
-                    victim = Some((i, t));
+            if (*s).state == LIVE {
+                if is_expired(s, now) {
+                    expired = Some(i);
+                    break;
+                }
+                if (*s).kind != KIND_LOCK {
+                    let t = (*s).last_access.load(Relaxed);
+                    if victim.map_or(true, |(_, vt)| t < vt) {
+                        victim = Some((i, t));
+                    }
                 }
                 sampled += 1;
-                if sampled == EVICTION_SAMPLES {
+                if sampled == EVICTION_SAMPLES && victim.is_some() {
                     break;
                 }
             }
             i = self.next(i);
         }
-        (*sh).hand = i;
-        match victim {
-            Some((idx, _)) => {
+        (*sh).hand = self.next(i);
+        match (expired, victim) {
+            (Some(idx), _) => {
+                self.remove_at(shard, idx);
+                (*self.hdr).expired.fetch_add(1, Relaxed);
+                true
+            }
+            (None, Some((idx, _))) => {
                 self.remove_at(shard, idx);
                 (*self.hdr).evictions.fetch_add(1, Relaxed);
                 true
             }
-            None => false,
+            (None, None) => false,
         }
     }
 
@@ -565,13 +664,10 @@ impl Kv {
         now: i64,
     ) -> Result<u32, KvError> {
         let sh = self.shard(shard);
-        if (*sh).count >= self.g.cap_per_shard {
-            self.purge_expired(shard, now);
-        }
         if kind == KIND_LOCK && (*sh).locks >= self.g.lock_cap_per_shard {
             return Err(KvError::LockQuota);
         }
-        if (*sh).count >= self.g.cap_per_shard && !self.evict_one(shard) {
+        if (*sh).count >= self.g.cap_per_shard && !self.evict_one(shard, now) {
             return Err(KvError::ShardFull);
         }
         let mut i = self.home(hash);
@@ -583,6 +679,7 @@ impl Kv {
         (*s).kind = kind;
         if kind == KIND_LOCK {
             (*sh).locks += 1;
+            self.note_lock_expiry(shard, expire_at);
         }
         (*s).key_len = key.len() as u32;
         (*s).hash = hash;
@@ -636,6 +733,7 @@ impl Kv {
         (*sh).count = 0;
         (*sh).ttl_count = 0;
         (*sh).locks = 0;
+        (*sh).lock_min_expire = 0;
         removed
     }
 }

@@ -58,6 +58,21 @@ echo "lock acquisitions: $acquired, violations: $violations"
 psql_in "$PG" -q -c "DROP FUNCTION public.kv_test_lock_cycle(text, text)"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 
+step "sweeper reclaims every expired entry while writers race with it (16 clients, 5 s)"
+psql_in "$PG" -q -c "SELECT kv.flush()" >/dev/null
+pgbench_in "$PG" -c 16 -j 4 -T 5 -f /test/sweep_stress.sql | bench_summary
+sleep 3   # > 2 sweep intervals (pg_kv.sweep_interval_ms = 1000) after the last TTL
+left=$(psql_in "$PG" -At -c "SELECT entries FROM kv.stats()")
+echo "entries left after the sweeper: $left"
+[ "$left" = 0 ] || { echo "FAIL: the sweeper left $left expired entries"; exit 1; }
+psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
+
+step "text that is not valid UTF-8 is refused on write and never stored"
+psql_in "$PG" -q -c "DROP DATABASE IF EXISTS kv_ascii"   -c "CREATE DATABASE kv_ascii ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+psql_in "$PG" -q -d kv_ascii -f /test/encoding_writer.sql >/dev/null
+psql_in "$PG" -q -f /test/encoding.sql | grep "encoding OK"
+psql_in "$PG" -q -c "DROP DATABASE kv_ascii"
+
 # Extra single-purpose servers, removed on exit.
 EXTRA=(pgkv-test-small pgkv-test-default pgkv-test-nopreload)
 docker rm -f "${EXTRA[@]}" >/dev/null 2>&1 || true

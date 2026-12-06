@@ -14,7 +14,16 @@
 - `kv.stats()` gains `locks`, `locks_fullest_shard`, `lock_capacity_per_shard` and `lock_rejections`. They are appended after the existing columns.
 - `kv.verify()` also checks slot states, kinds, value sizes of fixed-size kinds, lock invariants (TTL and token present), per-shard lock counts and capacity limits.
 - `#[pg_test]` tests (`src/tests.rs`), run by `cargo pgrx test` in the new Dockerfile target `pgrx-test`, in CI and in `ci/local.sh`.
+- Reading text back validates it as UTF-8 and raises `22021` instead of assuming it. SQL cannot reach this today (pgrx refuses non-UTF-8 arguments on write, tested from a `SQL_ASCII` database); it guards against a future write path that skips that check.
 - README: operational warnings at the top; exact lock semantics, capacity, monitoring and limitations (no fencing, lost on restart and failover).
+
+### Changed
+
+- TTLs, LRU timestamps and token buckets use the monotonic boot clock instead of the wall clock. Clock steps and NTP corrections no longer shorten or extend TTLs and locks.
+- The sweeper scans at most 1024 slots per shard-lock acquisition instead of a whole shard.
+- Inserting into a full shard no longer scans the whole shard for expired entries under its exclusive lock. Before, that scan ran on every insert while any entry of the shard had a TTL. The 16-entry eviction sample now reclaims an expired entry when it finds one, as Redis does, so an insert costs O(samples). `kv.lock` at its quota still purges its shard, but only once a lock may have expired.
+- Keys and sorted-set members are hashed with SipHash-1-3 keyed by a random per-start seed, instead of unkeyed FNV-1a, against hash flooding.
+- README: the memory formula includes the hash table's 4/3 headroom.
 
 ## v0.1.0 (2026-10-19)
 

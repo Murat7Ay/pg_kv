@@ -183,6 +183,26 @@ DROP ROLE kv_app;
 DROP ROLE kv_nobody;
 DO $$ BEGIN ASSERT kv.preloaded(), 'kv.preloaded() on a preloaded server'; END $$;
 
+-- the README's memory formula matches the segment actually requested
+DO $$
+DECLARE
+  shards bigint := current_setting('pg_kv.shards')::bigint;
+  cap bigint := ceil(current_setting('pg_kv.max_entries')::numeric / shards);
+  slot bigint := ceil((40 + current_setting('pg_kv.max_key_bytes')::int
+                          + current_setting('pg_kv.max_value_bytes')::int) / 8.0) * 8;
+  z bigint := current_setting('pg_kv.max_zset_members')::bigint;
+  node bigint := ceil((48 + current_setting('pg_kv.max_member_bytes')::int) / 8.0) * 8;
+  exact bigint;
+  readme numeric;
+  actual bigint := (SELECT shmem_bytes FROM kv.stats());
+BEGIN
+  exact := shards * (ceil(cap * 4 / 3.0) + 1) * slot + z * node + (ceil(z * 4 / 3.0) + 1) * 4;
+  readme := current_setting('pg_kv.max_entries')::numeric * 4 / 3 * slot + z * (node + 4 * 4 / 3.0);
+  ASSERT actual - exact BETWEEN 0 AND 65536,
+         format('shmem_bytes %s vs slots and pool %s: only headers may differ', actual, exact);
+  ASSERT abs(actual - readme) / actual < 0.01, format('README formula %s is off from %s by > 1 %%', readme, actual);
+END $$;
+
 SELECT kv.flush() AS flushed;
 SELECT * FROM kv.stats();
 SELECT 'smoke OK' AS result;

@@ -238,3 +238,29 @@ fn lock_quota_and_on_demand_reclamation() {
     yes(&format!("SELECT bool_and(kv.unlock('t11:' || i, 'u')) FROM generate_series(1, {n}) i"));
     verify();
 }
+
+#[pg_test]
+fn full_shards_reclaim_expired_entries_before_evicting() {
+    // Fill the whole (tiny) cache with short-lived entries and let them expire.
+    // The sweeper is off, so only inserts can reclaim them.
+    Spi::run("SELECT count(kv.set('t12:e' || i, 'v', interval '20 milliseconds')) FROM generate_series(1, 2000) i").unwrap();
+    Spi::run("SELECT pg_sleep(0.05)").unwrap();
+    let (ev0, ex0) = (
+        one::<i64>("SELECT evictions FROM kv.stats()").unwrap(),
+        one::<i64>("SELECT expired FROM kv.stats()").unwrap(),
+    );
+    // 300 inserts into full shards (~75 of 256 slots each): each insert samples
+    // up to 16 live entries, finds an expired one among them and reclaims it
+    // instead of evicting a live entry. (Sampling is approximate, as in Redis:
+    // once live entries dominate a shard, a sample can miss the expired ones.)
+    Spi::run("SELECT count(kv.set('t12:n' || i, 'v')) FROM generate_series(1, 300) i").unwrap();
+    let (ev, ex) = (
+        one::<i64>("SELECT evictions FROM kv.stats()").unwrap() - ev0,
+        one::<i64>("SELECT expired FROM kv.stats()").unwrap() - ex0,
+    );
+    assert_eq!(ev, 0, "a live entry was evicted while expired ones were left ({ex} reclaimed)");
+    assert!(ex >= 1, "nothing was reclaimed");
+    yes("SELECT bool_and(kv.get('t12:n' || i) = 'v') FROM generate_series(1, 300) i");
+    Spi::run("SELECT count(kv.del('t12:n' || i)) FROM generate_series(1, 300) i").unwrap();
+    verify();
+}

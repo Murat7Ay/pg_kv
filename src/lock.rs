@@ -70,7 +70,7 @@ impl Kv {
         if lock && (*self.shard(shard)).locks >= self.g.lock_cap_per_shard {
             // Expired locks still count until reclaimed: reclaim them now. This
             // may remove (and move) the expired entry found above, so look again.
-            self.purge_expired(shard, now);
+            self.purge_expired_locks_if_due(shard, now);
             if (*self.shard(shard)).locks >= self.g.lock_cap_per_shard {
                 (*self.hdr).lock_rejections.fetch_add(1, Relaxed);
                 return Err(KvError::LockQuota);
@@ -87,6 +87,7 @@ impl Kv {
                 (*s).last_access.store(now, Relaxed);
                 if lock {
                     self.make_lock(shard, s);
+                    self.note_lock_expiry(shard, expire_at);
                 }
             }
             None => {
@@ -142,6 +143,7 @@ impl Kv {
             Some(i) => {
                 let s = self.slot(shard, i);
                 self.set_expiry(shard, s, expire_at);
+                self.note_lock_expiry(shard, expire_at);
                 (*s).last_access.store(now, Relaxed);
                 true
             }
