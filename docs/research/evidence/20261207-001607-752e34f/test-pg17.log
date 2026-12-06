@@ -1,0 +1,76 @@
+ Container pg_kv-typed-pg-1  Recreate
+ Container pg_kv-typed-pg-1  Recreated
+ Container pg_kv-typed-pg-1  Starting
+ Container pg_kv-typed-pg-1  Started
+
+== server: PostgreSQL 17.12 (Debian 17.12-1.pgdg13+1)
+
+== functional: strings
+psql:/test/smoke.sql:7: NOTICE:  extension "pg_kv" does not exist, skipping
+ smoke OK
+
+== functional: rate limiting
+ rate_limit OK
+
+== functional: sorted sets
+psql:/test/zset.sql:167: NOTICE:  ranks and scores of 4498 members match the SQL ground truth
+ zset OK
+
+== functional: hashes
+psql:/test/hash.sql:151: NOTICE:  fields of 9 hashes match the SQL ground truth
+ hash OK
+
+== functional: sets
+psql:/test/set.sql:108: NOTICE:  members of 9 sets match the SQL ground truth
+ set OK
+
+== functional: bytea and jsonb
+ typed OK
+
+== functional: conditional set and locks
+ locks OK
+
+== stress: strings + locks + sorted sets + hashes + sets mixed (32 clients, 20 s), kv.verify() running concurrently
+concurrent verify runs: 15 ok, 0 failed
+number of failed transactions: 0 (0.000%)
+tps = 21455.058683 (without initial connection time)
+verify: 6459 live entries, invariants OK
+
+== rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)
+number of failed transactions: 0 (0.000%)
+tps = 32829.142518 (without initial connection time)
+allowed calls: 1000
+
+== locks are mutually exclusive under concurrency (32 clients, 10 s, 4 locks)
+number of failed transactions: 0 (0.000%)
+tps = 20044.390657 (without initial connection time)
+lock acquisitions: 124136, violations: 0
+verify: 5966 live entries, invariants OK
+
+== sweeper reclaims every expired entry while writers race with it (16 clients, 5 s)
+number of failed transactions: 0 (0.000%)
+tps = 29813.238358 (without initial connection time)
+entries left after the sweeper: 0
+verify: 0 live entries, invariants OK
+
+== text that is not valid UTF-8 is refused on write and never stored
+NOTICE:  database "kv_ascii" does not exist, skipping
+ encoding OK
+
+== small limits: pool exhaustion, eviction under load
+ limits OK
+number of failed transactions: 0 (0.000%)
+tps = 25214.793550 (without initial connection time)
+verify: 785 live entries, invariants OK
+stats: (785,1024,11474,27312,149132,38090,33063,33,200,993244,0,0,128,2,34,100,13,100)
+
+== image preloads pg_kv with its default command (as Testcontainers and Kubernetes run it)
+CREATE EXTENSION
+shared_preload_libraries = pg_kv, kv.preloaded() = true
+
+== CREATE EXTENSION is refused when pg_kv is not preloaded
+NOTICE:  refused as expected: pg_kv must be loaded through shared_preload_libraries
+DO
+pg_kv installed: false
+
+== all tests passed
