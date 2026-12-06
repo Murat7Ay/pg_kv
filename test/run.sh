@@ -33,9 +33,10 @@ step "server: PostgreSQL $(psql_in "$PG" -At -c 'SHOW server_version')"
 step "functional: strings";       psql_in "$PG" -q -f /test/smoke.sql | tail -2 | head -1
 step "functional: rate limiting"; psql_in "$PG" -q -f /test/rate_limit.sql | tail -2 | head -1
 step "functional: sorted sets";   psql_in "$PG" -q -f /test/zset.sql 2>&1 | grep -E 'match the SQL|zset OK'
+step "functional: hashes";        psql_in "$PG" -q -f /test/hash.sql 2>&1 | grep -E 'match the SQL|hash OK'
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
-step "stress: strings + locks + sorted sets mixed (32 clients, 20 s), kv.verify() running concurrently"
+step "stress: strings + locks + sorted sets + hashes mixed (32 clients, 20 s), kv.verify() running concurrently"
 # kv.verify() runs throughout: it holds every shard lock at once and cross-checks
 # the element pools against the containers while the writers wait for it.
 ( set +e; v=0; f=0; end=$((SECONDS + 18))
@@ -46,8 +47,8 @@ step "stress: strings + locks + sorted sets mixed (32 clients, 20 s), kv.verify(
   echo "concurrent verify runs: $v ok, $f failed"
   [ "$f" = 0 ] && [ "$v" -gt 0 ] ) &
 VERIFIER=$!
-pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 \
-  -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 | bench_summary
+pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 \
+  -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 | bench_summary
 wait "$VERIFIER"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 
@@ -99,10 +100,11 @@ run_server() { # $1 = name, rest = optional postgres command
 step "small limits: pool exhaustion, eviction under load"
 SMALL=pgkv-test-small
 run_server "$SMALL" postgres -c shared_preload_libraries=pg_kv -c pg_kv.max_entries=1024 -c pg_kv.shards=4 \
-  -c pg_kv.max_zset_members=200 -c pg_kv.max_member_bytes=16 -c pg_kv.sweep_interval_ms=50
+  -c pg_kv.max_zset_members=200 -c pg_kv.max_member_bytes=16 -c pg_kv.max_hash_fields=100 \
+  -c pg_kv.sweep_interval_ms=50
 psql_in "$SMALL" -q -f /test/limits.sql | tail -2 | head -1
-pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 \
-  -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 | bench_summary
+pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 \
+  -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 | bench_summary
 psql_in "$SMALL" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'" \
                      -c "SELECT 'stats: ' || row(s.*)::text FROM kv.stats() s"
 

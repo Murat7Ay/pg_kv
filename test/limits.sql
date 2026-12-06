@@ -1,5 +1,6 @@
 -- Edge cases that need tiny limits. Run against a server started with
 --   pg_kv.max_entries=1024 pg_kv.shards=4 pg_kv.max_zset_members=200 pg_kv.max_member_bytes=16
+--   pg_kv.max_hash_fields=100
 \set ON_ERROR_STOP on
 \pset footer off
 CREATE EXTENSION IF NOT EXISTS pg_kv;
@@ -26,6 +27,34 @@ BEGIN
   ASSERT kv.zrem('full', 'm1');
   ASSERT kv.zadd('other', 'x', 1), 'a freed node is reused';
   ASSERT kv.verify() = 2, 'invariants after pool exhaustion';
+END $$;
+
+-- hash field pool exhaustion: a clear error, nothing evicted, nothing left behind
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  FOR i IN 1..100 LOOP PERFORM kv.hset('hfull:' || (i % 3), 'f' || i, 'v'); END LOOP;
+  ASSERT (SELECT hash_fields = hash_capacity FROM kv.stats()), 'the pool is full';
+  BEGIN
+    PERFORM kv.hset('hfull:0', 'one-more', 'v');
+    RAISE EXCEPTION 'hash pool overflow accepted';
+  EXCEPTION WHEN program_limit_exceeded THEN
+    IF SQLERRM NOT LIKE '%hash field pool is full%' THEN RAISE; END IF;
+  END;
+  BEGIN
+    PERFORM kv.hincrby('hnew', 'f');
+    RAISE EXCEPTION 'hash pool overflow accepted for a new hash';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL;
+  END;
+  ASSERT kv.ttl('hnew') = -2, 'a failed hset does not leave an empty hash behind';
+  ASSERT kv.hlen('hfull:0') + kv.hlen('hfull:1') + kv.hlen('hfull:2') = 100, 'no field was lost or evicted';
+  ASSERT NOT kv.hset('hfull:1', 'f1', 'updated'), 'updating a field needs no node';
+  ASSERT kv.hget('hfull:1', 'f1') = 'updated';
+  ASSERT kv.hdel('hfull:1', 'f1');
+  ASSERT kv.hset('hnew', 'f', 'v'), 'a freed node is reused';
+  ASSERT kv.verify() = 4, 'invariants after hash pool exhaustion';
+  PERFORM kv.flush();
+  ASSERT (SELECT hash_fields FROM kv.stats()) = 0, 'flush frees every field';
 END $$;
 
 -- flush and eviction free sorted-set members

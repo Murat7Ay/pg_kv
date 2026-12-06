@@ -154,6 +154,10 @@ impl Pool {
         std::slice::from_raw_parts(self.key_ptr(n), (*self.head(n)).key_len as usize)
     }
 
+    pub unsafe fn val_of<'a>(&self, n: u32) -> &'a [u8] {
+        std::slice::from_raw_parts(self.key_ptr(n).add(self.g.key_max), (*self.head(n)).val_len as usize)
+    }
+
     /// Replaces node `n`'s value. Needs the exclusive lock; `val` fits `val_max`.
     pub unsafe fn set_val(&self, n: u32, val: &[u8]) {
         ptr::copy_nonoverlapping(val.as_ptr(), self.key_ptr(n).add(self.g.key_max), val.len());

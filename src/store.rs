@@ -14,6 +14,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use crate::pool::{Pool, PoolGeom};
+use crate::list::{self, LNode, ListVal};
 use crate::zset::ZNode;
 
 pub const MAGIC: u64 = 0x7067_6b76_0000_0004;
@@ -36,7 +37,9 @@ pub const KIND_ZSET: u32 = 2;
 /// owner-only `kv.force_unlock` and `kv.flush` can change or remove it; it is
 /// never evicted. See `lock.rs`.
 pub const KIND_LOCK: u32 = 3;
-pub const KIND_MAX: u32 = KIND_LOCK;
+/// A hash: field -> value pairs in the hash element pool (`hash.rs`).
+pub const KIND_HASH: u32 = 4;
+pub const KIND_MAX: u32 = KIND_HASH;
 
 #[repr(C)]
 pub struct Header {
@@ -100,19 +103,28 @@ pub struct Geometry {
     /// Sorted-set element pool (`pg_kv.max_zset_members` nodes; 0 disables
     /// sorted sets).
     pub zpool: PoolGeom,
+    /// Hash element pool (`pg_kv.max_hash_fields` nodes; 0 disables hashes).
+    pub hpool: PoolGeom,
     pub total: usize,
 }
 
+/// Server settings that size the segment (all `PGC_POSTMASTER` GUCs).
+pub struct Limits {
+    pub max_entries: i32,
+    pub key_max: i32,
+    pub val_max: i32,
+    pub shards: i32,
+    pub zset_members: i32,
+    pub member_max: i32,
+    pub lock_percent: i32,
+    pub hash_fields: i32,
+    pub hash_field_max: i32,
+    pub hash_value_max: i32,
+}
+
 impl Geometry {
-    pub fn new(
-        max_entries: i32,
-        key_max: i32,
-        val_max: i32,
-        shards: i32,
-        zset_members: i32,
-        member_max: i32,
-        lock_percent: i32,
-    ) -> Self {
+    pub fn new(l: &Limits) -> Self {
+        let Limits { max_entries, key_max, val_max, shards, zset_members, member_max, lock_percent, .. } = *l;
         let nshards = shards.max(1) as u32;
         let max_entries = max_entries.max(1) as u64;
         let cap_per_shard = max_entries.div_ceil(nshards as u64).max(1) as u32;
@@ -132,7 +144,14 @@ impl Geometry {
         let slots_end = slots_off + nshards as usize * slots_per_shard as usize * slot_size;
         let zpool =
             PoolGeom::new(slots_end, zset_members.max(0) as u32, size_of::<ZNode>(), member_max as usize, 0);
-        let total = zpool.end;
+        let hpool = PoolGeom::new(
+            zpool.end,
+            l.hash_fields.max(0) as u32,
+            size_of::<LNode>(),
+            l.hash_field_max as usize,
+            l.hash_value_max as usize,
+        );
+        let total = hpool.end;
         Geometry {
             nshards,
             slots_per_shard,
@@ -144,12 +163,18 @@ impl Geometry {
             shards_off,
             slots_off,
             zpool,
+            hpool,
             total,
         }
     }
 
     /// LWLocks in the tranche: one per shard, then one per element pool.
     pub fn nlocks(&self) -> u32 {
+        self.nshards + 2
+    }
+
+    /// Tranche index of the hash pool's lock.
+    pub fn hpool_lock(&self) -> u32 {
         self.nshards + 1
     }
 
@@ -202,12 +227,20 @@ pub fn raise(code: PgSqlErrorCode, message: impl Into<String>, hint: Option<&str
     unreachable!()
 }
 
+/// Which element pool an error is about.
+#[derive(Clone, Copy)]
+pub enum PoolKind {
+    Zset,
+    Hash,
+}
+
 /// Errors detected while a lock is held; raised only after the locks are released.
 pub enum KvError {
     WrongType,
     NotInteger,
     Overflow,
-    PoolFull,
+    /// The element pool of this container type has no free node.
+    PoolFull(PoolKind),
     NotANumber,
     /// kv.lock: the key's shard already holds its quota of live locks.
     LockQuota,
@@ -232,10 +265,15 @@ impl KvError {
             ),
             KvError::NotInteger => raise(ERRCODE_INVALID_TEXT_REPRESENTATION, "pg_kv: value is not an integer", None),
             KvError::Overflow => raise(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "pg_kv: increment would overflow", None),
-            KvError::PoolFull => raise(
+            KvError::PoolFull(PoolKind::Zset) => raise(
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 "pg_kv: the sorted-set member pool is full",
                 Some("Raise pg_kv.max_zset_members (requires a restart) or remove members."),
+            ),
+            KvError::PoolFull(PoolKind::Hash) => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "pg_kv: the hash field pool is full",
+                Some("Raise pg_kv.max_hash_fields (requires a restart) or remove fields."),
             ),
             KvError::NotANumber => {
                 raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: resulting score is not a number", None)
@@ -291,6 +329,8 @@ pub struct Kv {
     pub(crate) slots: *mut u8,
     /// Sorted-set element pool.
     pub zpool: Pool,
+    /// Hash element pool.
+    pub hpool: Pool,
     pub(crate) locks: *mut pg_sys::LWLockPadded,
 }
 
@@ -304,6 +344,7 @@ impl Kv {
             shards: base.add(g.shards_off).cast(),
             slots: base.add(g.slots_off),
             zpool: Pool::attach(g.zpool, base, g.zpool_lock()),
+            hpool: Pool::attach(g.hpool, base, g.hpool_lock()),
             locks,
         };
         if fresh {
@@ -321,6 +362,7 @@ impl Kv {
                 u64::from_le_bytes(seed[8..].try_into().unwrap_or_default()),
             ];
             kv.zpool.init();
+            kv.hpool.init();
         }
         kv.seed = (*kv.hdr).hash_seed;
         kv
@@ -340,6 +382,11 @@ impl Kv {
         self.hash_parts(&[key])
     }
 
+    /// Hash of a container element: (container id, element key).
+    pub fn elem_hash(&self, owner: u64, key: &[u8]) -> u64 {
+        self.hash_parts(&[&owner.to_le_bytes(), key])
+    }
+
     fn lock_n(&self, n: u32, exclusive: bool) -> LockGuard {
         let mode = if exclusive {
             pg_sys::LWLockMode::LW_EXCLUSIVE
@@ -353,12 +400,20 @@ impl Kv {
         }
     }
 
+    pub fn pool_lock(&self, pool: &Pool, exclusive: bool) -> LockGuard {
+        self.lock_n(pool.lock, exclusive)
+    }
+
     pub fn lock(&self, shard: u32, exclusive: bool) -> LockGuard {
         self.lock_n(shard, exclusive)
     }
 
     pub fn zset_lock(&self, exclusive: bool) -> LockGuard {
         self.lock_n(self.zpool.lock, exclusive)
+    }
+
+    pub fn hash_lock(&self, exclusive: bool) -> LockGuard {
+        self.lock_n(self.hpool.lock, exclusive)
     }
 
     pub fn check_sizes(&self, key: &[u8], val: Option<&[u8]>) {
@@ -447,15 +502,21 @@ impl Kv {
         (*s).expire_at = expire_at;
     }
 
-    /// Frees whatever the slot's value owns outside the slot (sorted-set nodes,
-    /// the shard's lock count) and turns it back into a plain string slot. Needs
-    /// the shard's exclusive lock and takes the sorted-set lock, so callers must
-    /// not hold that one unless they cleared `kind` first.
+    /// Frees whatever the slot's value owns outside the slot (container
+    /// elements, the shard's lock count) and turns it back into a plain string
+    /// slot. Needs the shard's exclusive lock and takes the container's pool
+    /// lock, so callers must not hold a pool lock.
     pub unsafe fn release_value(&self, shard: u32, s: *mut Slot) {
         match (*s).kind {
             KIND_ZSET => {
                 let _z = self.zset_lock(true);
                 self.zset_free_locked(s);
+            }
+            KIND_HASH => {
+                let _h = self.hash_lock(true);
+                let mut lv: ListVal = self.read_val_as(s);
+                list::clear(&self.hpool, &mut lv);
+                self.write_val_as(s, lv);
             }
             KIND_LOCK => (*self.shard(shard)).locks -= 1,
             _ => {}

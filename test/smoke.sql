@@ -192,15 +192,23 @@ DECLARE
                           + current_setting('pg_kv.max_value_bytes')::int) / 8.0) * 8;
   z bigint := current_setting('pg_kv.max_zset_members')::bigint;
   node bigint := ceil((48 + current_setting('pg_kv.max_member_bytes')::int) / 8.0) * 8;
+  h bigint := current_setting('pg_kv.max_hash_fields')::bigint;
+  hnode bigint := ceil((32 + current_setting('pg_kv.max_hash_field_bytes')::int
+                           + current_setting('pg_kv.max_hash_value_bytes')::int) / 8.0) * 8;
   exact bigint;
   readme numeric;
   actual bigint := (SELECT shmem_bytes FROM kv.stats());
 BEGIN
-  exact := shards * (ceil(cap * 4 / 3.0) + 1) * slot + z * node + (ceil(z * 4 / 3.0) + 1) * 4;
-  readme := current_setting('pg_kv.max_entries')::numeric * 4 / 3 * slot + z * (node + 4 * 4 / 3.0);
+  exact := shards * (ceil(cap * 4 / 3.0) + 1) * slot + z * node + (ceil(z * 4 / 3.0) + 1) * 4
+           + h * hnode + (ceil(h * 4 / 3.0) + 1) * 4;
+  readme := current_setting('pg_kv.max_entries')::numeric * 4 / 3 * slot + z * (node + 4 * 4 / 3.0)
+           + h * (hnode + 4 * 4 / 3.0);
   ASSERT actual - exact BETWEEN 0 AND 65536,
          format('shmem_bytes %s vs slots and pool %s: only headers may differ', actual, exact);
   ASSERT abs(actual - readme) / actual < 0.01, format('README formula %s is off from %s by > 1 %%', readme, actual);
+  -- What PostgreSQL actually reserved for the segment, alignment included.
+  ASSERT (SELECT allocated_size - actual BETWEEN 0 AND 128 FROM pg_shmem_allocations WHERE name = 'pg_kv'),
+         'pg_shmem_allocations differs from shmem_bytes by more than cache-line alignment';
 END $$;
 
 SELECT kv.flush() AS flushed;

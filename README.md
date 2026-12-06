@@ -157,9 +157,28 @@ Ordering and ranges:
 - `zrange` takes inclusive ranks, and negative ranks count from the end, as in Redis.
 - Postgres has no index that answers rank cheaply: `count(*) WHERE score > x` is O(n). Here the rank comes from a treap that keeps subtree sizes.
 
+### Hashes
+
+```sql
+SELECT kv.hset('user:42', 'name', 'Ada');        -- true if the field is new
+SELECT kv.hget('user:42', 'name');               -- 'Ada', NULL if missing
+SELECT kv.hincrby('user:42', 'visits');          -- 1, then 2, ... (a missing field starts at 0)
+SELECT kv.hexists('user:42', 'email');           -- false
+SELECT kv.hlen('user:42');                       -- 2
+SELECT * FROM kv.hgetall('user:42');             -- field | value, in insertion order
+SELECT kv.hdel('user:42', 'name');               -- an emptied hash is deleted, as in Redis
+SELECT kv.expire('user:42', interval '30 minutes');  -- TTLs apply to the whole hash
+```
+
+Capacity and errors:
+- Fields come from one pool shared by every hash, `pg_kv.max_hash_fields` fields (default 50 000). Field names are at most `pg_kv.max_hash_field_bytes` (64) bytes and values at most `pg_kv.max_hash_value_bytes` (256) bytes.
+- When the pool is full, adding a field fails with `54000` (`the hash field pool is full`). Nothing is evicted to make room, and existing fields are unchanged. Updating an existing field still works, since it needs no new node.
+- Oversized field names or values fail with `54000`. `kv.hincrby` on a value that is not an integer fails with `22P02`, and on overflow with `22003`, like `kv.incr`.
+- A hash key is a key like any other: it counts against `pg_kv.max_entries`, it can be evicted (its fields go back to the pool), and `kv.del`, `kv.set` and expiry free its fields.
+
 ### Value kinds
 
-A key holds a string, a token bucket or a sorted set:
+A key holds a string, a token bucket, a sorted set, a hash or a lock:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
 - `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
@@ -189,7 +208,9 @@ builder.Services.AddRateLimiter(o => o
 - **Shared memory** is sized at server start.
   - Keys: `max_entries × 4/3 × (max_key_bytes + max_value_bytes + 40 B)`. The 4/3 is the hash table's headroom, since shards stay at most 75 % full. With the defaults that is about 60 MB.
   - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B + 4/3 × 4 B)`, about 12 MB with the defaults.
-  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure.
+  - Hash field pool: `max_hash_fields × (max_hash_field_bytes + max_hash_value_bytes + 32 B + 4/3 × 4 B)`, about 18 MB with the defaults.
+  - Each pool is preallocated whole at server start and never grows. Setting a pool's size GUC to 0 disables that type and gives back its memory, but like every pg_kv setting it takes effect only after a restart.
+  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 89 MB. Besides the segment, pg_kv takes `pg_kv.shards + 2` LWLocks (128 B each) from PostgreSQL's lock array.
 - **Sharding:** the key table is split into `pg_kv.shards` shards (default 64), each with its own LWLock. Reads take a shared lock and writes an exclusive one, on that shard only.
 - **Hash table per shard:** open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each shard stays at most about 75% full.
 - **Hashing:** keys and sorted-set members are hashed with SipHash-1-3, keyed with a random seed drawn at server start. Clients cannot precompute keys that collide into one shard or probe run (hash flooding).
@@ -238,6 +259,9 @@ Then, in either case:
 | `pg_kv.sweep_interval_ms` | 1000 | expiry sweep period |
 | `pg_kv.max_zset_members` | 100000 | total sorted-set members across all sets (0 disables sorted sets); `zadd` fails when the pool is full |
 | `pg_kv.max_member_bytes` | 64 | max sorted-set member size |
+| `pg_kv.max_hash_fields` | 50000 | total hash fields across all hashes (0 disables hashes); adding a field fails with `54000` when the pool is full |
+| `pg_kv.max_hash_field_bytes` | 64 | max hash field name size (1–65535) |
+| `pg_kv.max_hash_value_bytes` | 256 | max hash field value size (32–65535) |
 | `pg_kv.lock_shard_percent` | 50 | share of each shard's capacity that locks may take (1–90); `kv.lock` fails with `54000` beyond it |
 
 ## Semantics: read this before using it
@@ -245,7 +269,7 @@ Then, in either case:
 - **Not transactional.** `kv.set` inside a transaction that rolls back still happened, the same as calling Redis from your app. This is intentional for a cache.
 - **Not durable.** The cache is empty after a restart or crash.
 - **Not replicated.** Standbys have their own, independent cache.
-- **Fixed-size slots and pool.** Memory is preallocated and does not grow; oversized keys, values or members raise an error.
+- **Fixed-size slots and pools.** Memory is preallocated and does not grow; oversized keys, values, members or fields raise an error, and a full element pool refuses new elements instead of evicting live ones.
 - **One keyspace per cluster.** The shared memory is shared by every database on the server. Installing the extension in two databases gives both the same keys, so prefix keys per application or tenant.
 
 ## Access control
@@ -269,8 +293,8 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, `kv.zadd` on a string, `kv.unlock` on a string |
-| `54000` | `program_limit_exceeded` | key, value, token or member larger than its limit; sorted-set member pool full; the key's shard is at its lock quota (`kv.lock`) |
+| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set or hash, `kv.zadd` or `kv.hset` on a string, `kv.unlock` on a string |
+| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member pool or hash field pool full; the key's shard is at its lock quota (`kv.lock`) |
 | `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |

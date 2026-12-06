@@ -10,7 +10,7 @@
 //! Everything that touches nodes or the index needs the sorted-set pool lock.
 
 use crate::pool::Pool;
-use crate::store::{raise, KvError, Kv, Slot};
+use crate::store::{raise, KvError, Kv, PoolKind, Slot};
 use pgrx::PgSqlErrorCode;
 use std::cmp::Ordering;
 
@@ -44,7 +44,7 @@ impl ZsetVal {
 
 impl Kv {
     fn member_hash(&self, zid: u64, member: &[u8]) -> u64 {
-        self.hash_parts(&[&zid.to_le_bytes(), member])
+        self.elem_hash(zid, member)
     }
 
     fn zp(&self) -> &Pool {
@@ -267,7 +267,7 @@ impl Kv {
                 if new.is_nan() {
                     return Err(KvError::NotANumber);
                 }
-                let n = self.znode_alloc(zv.zid, hash, member, new).ok_or(KvError::PoolFull)?;
+                let n = self.znode_alloc(zv.zid, hash, member, new).ok_or(KvError::PoolFull(PoolKind::Zset))?;
                 self.zp().index_insert(n);
                 zv.root = self.ztree_insert(zv.root, n);
                 zv.count += 1;

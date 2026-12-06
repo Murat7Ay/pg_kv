@@ -348,3 +348,69 @@ fn element_pool_nodes_are_freed_when_a_sorted_set_is_evicted() {
     Spi::run("SELECT kv.del('te:s' || i) FROM generate_series(1, 4000) i").unwrap();
     assert_eq!(zset_used(), base);
 }
+
+// ------------------------------------------------------------------ hashes
+
+fn hash_used() -> i64 {
+    one::<i64>("SELECT hash_fields FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn hash_basics_and_errors() {
+    yes("SELECT kv.hset('th:a', 'f', 'v1')");
+    no("SELECT kv.hset('th:a', 'f', 'v2')");
+    assert_eq!(text("SELECT kv.hget('th:a', 'f')").as_deref(), Some("v2"));
+    assert_eq!(one::<i64>("SELECT kv.hincrby('th:a', 'n', 5)"), Some(5));
+    assert_eq!(one::<i64>("SELECT kv.hlen('th:a')"), Some(2));
+    yes("SELECT kv.hexists('th:a', 'n')");
+    assert_eq!(text("SELECT string_agg(field, ',') FROM kv.hgetall('th:a')").as_deref(), Some("f,n"));
+    raises("kv.hincrby('th:a', 'f')", "invalid_text_representation");
+    raises("kv.get('th:a')", "wrong_object_type");
+    Spi::run("SELECT kv.set('th:s', 'x')").unwrap();
+    raises("kv.hset('th:s', 'f', 'v')", "wrong_object_type");
+    raises("kv.hset('th:a', repeat('f', 65), 'v')", "program_limit_exceeded");
+    raises("kv.hset('th:a', 'f', repeat('v', 257))", "program_limit_exceeded");
+    yes("SELECT kv.hdel('th:a', 'f')");
+    yes("SELECT kv.hdel('th:a', 'n')");
+    assert_eq!(one::<i64>("SELECT kv.ttl('th:a')"), Some(-2), "an emptied hash is deleted");
+    yes("SELECT kv.del('th:s')");
+    verify();
+}
+
+/// Every way a hash goes away frees its fields; a full pool is a clean 54000.
+#[pg_test]
+fn hash_pool_reclamation_and_exhaustion() {
+    let base = hash_used();
+    Spi::run("SELECT kv.hset('tr:a', 'f' || i, 'v') FROM generate_series(1, 40) i").unwrap();
+    assert_eq!(hash_used(), base + 40);
+    yes("SELECT kv.del('tr:a')");
+    Spi::run("SELECT kv.hset('tr:b', 'f' || i, 'v') FROM generate_series(1, 40) i").unwrap();
+    Spi::run("SELECT kv.set('tr:b', 'plain')").unwrap();
+    yes("SELECT kv.del('tr:b')");
+    Spi::run("SELECT kv.hset('tr:c', 'f' || i, 'v') FROM generate_series(1, 40) i").unwrap();
+    yes("SELECT kv.expire('tr:c', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    yes("SELECT kv.hset('tr:c', 'x', 'v')");
+    assert_eq!(hash_used(), base + 1, "the expired hash's fields were freed");
+    yes("SELECT kv.del('tr:c')");
+    assert_eq!(hash_used(), base);
+    // Exhaustion (the test server has 256 hash fields).
+    let free = 256 - base;
+    Spi::run(&format!("SELECT kv.hset('tr:full' || (i % 5), 'f' || i, 'v') FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.hset('tr:full0', 'more', 'v')", "program_limit_exceeded");
+    raises("kv.hset('tr:new', 'more', 'v')", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tr:new')"), Some(-2));
+    verify();
+    Spi::run("SELECT kv.del('tr:full' || i) FROM generate_series(0, 4) i").unwrap();
+    assert_eq!(hash_used(), base);
+    // Eviction frees the fields of evicted hashes.
+    Spi::run("SELECT kv.hset('tv:h' || i, 'f', 'v') FROM generate_series(1, 100) i").unwrap();
+    Spi::run("SELECT kv.set('tv:s' || i, 'v') FROM generate_series(1, 4000) i").unwrap();
+    let left = one::<i64>("SELECT count(*) FROM generate_series(1, 100) i WHERE kv.hlen('tv:h' || i) > 0").unwrap_or(-1);
+    assert!(left < 100, "no hash was evicted");
+    assert_eq!(hash_used(), base + left);
+    verify();
+    Spi::run("SELECT kv.del('tv:h' || i) FROM generate_series(1, 100) i").unwrap();
+    Spi::run("SELECT kv.del('tv:s' || i) FROM generate_series(1, 4000) i").unwrap();
+    assert_eq!(hash_used(), base);
+}

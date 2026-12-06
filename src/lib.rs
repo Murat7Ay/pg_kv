@@ -9,6 +9,8 @@
 //! and sorted sets (`kv.zadd`, `kv.zrank`, ...). See `store.rs` for the layout.
 
 mod bucket;
+mod hash;
+mod list;
 mod lock;
 mod pool;
 mod store;
@@ -23,9 +25,11 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use lock::SetCond;
+use list::ListVal;
+use pool::Pool;
 use store::{
-    as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, EMPTY, KIND_BUCKET, KIND_LOCK, KIND_MAX,
-    KIND_STRING, KIND_ZSET, LIVE,
+    as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
+    KIND_MAX, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -40,21 +44,27 @@ static SWEEP_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static MAX_ZSET_MEMBERS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
 static MAX_MEMBER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 static LOCK_SHARD_PERCENT: GucSetting<i32> = GucSetting::<i32>::new(50);
+static MAX_HASH_FIELDS: GucSetting<i32> = GucSetting::<i32>::new(50_000);
+static MAX_HASH_FIELD_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
+static MAX_HASH_VALUE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(256);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
     "Add pg_kv to shared_preload_libraries in postgresql.conf and restart PostgreSQL.";
 
 fn geometry() -> Geometry {
-    Geometry::new(
-        MAX_ENTRIES.get(),
-        MAX_KEY_BYTES.get(),
-        MAX_VALUE_BYTES.get(),
-        SHARDS.get(),
-        MAX_ZSET_MEMBERS.get(),
-        MAX_MEMBER_BYTES.get(),
-        LOCK_SHARD_PERCENT.get(),
-    )
+    Geometry::new(&Limits {
+        max_entries: MAX_ENTRIES.get(),
+        key_max: MAX_KEY_BYTES.get(),
+        val_max: MAX_VALUE_BYTES.get(),
+        shards: SHARDS.get(),
+        zset_members: MAX_ZSET_MEMBERS.get(),
+        member_max: MAX_MEMBER_BYTES.get(),
+        lock_percent: LOCK_SHARD_PERCENT.get(),
+        hash_fields: MAX_HASH_FIELDS.get(),
+        hash_field_max: MAX_HASH_FIELD_BYTES.get(),
+        hash_value_max: MAX_HASH_VALUE_BYTES.get(),
+    })
 }
 
 /// Filled in by the shmem startup hook in the postmaster and inherited by every
@@ -172,6 +182,123 @@ fn zset_upsert(key: &str, member: &str, f: impl FnOnce(Option<f64>) -> f64) -> (
     result.unwrap_or_else(|e| e.raise())
 }
 
+/// Runs `f` on the live container of `kind` stored under `key`, with the shard
+/// lock and the container's pool lock held in shared mode. Returns None when
+/// the key is missing or expired; raises WRONGTYPE for another kind.
+fn list_read<R>(
+    key: &str,
+    kind: u32,
+    pool: impl FnOnce(&Kv) -> Pool,
+    f: impl FnOnce(&Kv, &ListVal) -> Result<R, KvError>,
+) -> Option<R> {
+    let kv = kv();
+    let key = key.as_bytes();
+    if key.len() > kv.g.key_max {
+        return None;
+    }
+    let hash = kv.hash_key(key);
+    let shard = kv.shard_of(hash);
+    let now = now();
+    let pool = pool(&kv);
+    let result: Result<Option<R>, KvError> = {
+        let _g = kv.lock(shard, false);
+        unsafe {
+            match kv.find(shard, hash, key) {
+                Some(i) if !is_expired(kv.slot(shard, i), now) => {
+                    let s = kv.slot(shard, i);
+                    if (*s).kind != kind {
+                        Err(KvError::WrongType)
+                    } else {
+                        (*s).last_access.store(now, Relaxed);
+                        let lv: ListVal = kv.read_val_as(s);
+                        let _p = kv.pool_lock(&pool, false);
+                        f(&kv, &lv).map(Some)
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
+    };
+    result.unwrap_or_else(|e| e.raise())
+}
+
+/// Runs `f` on the container of `kind` stored under `key` with the shard lock
+/// and the pool lock held exclusively. With `create`, a missing or expired key
+/// becomes a new empty container first; without, `f` is not called and the
+/// result is None. A container left empty is deleted, as in Redis, so a failed
+/// first insert leaves nothing behind. Errors are raised after the locks drop.
+fn list_write<R>(
+    key: &str,
+    kind: u32,
+    create: bool,
+    pool: impl FnOnce(&Kv) -> Pool,
+    f: impl FnOnce(&Kv, &mut ListVal) -> Result<R, KvError>,
+) -> Option<R> {
+    let kv = kv();
+    let key = key.as_bytes();
+    if create {
+        kv.check_sizes(key, None);
+    } else if key.len() > kv.g.key_max {
+        return None;
+    }
+    let hash = kv.hash_key(key);
+    let shard = kv.shard_of(hash);
+    let now = now();
+    let pool = pool(&kv);
+    let result: Result<Option<R>, KvError> = {
+        let _g = kv.lock(shard, true);
+        unsafe {
+            // Find or create the slot before taking the pool lock: making room
+            // for a new key may evict (and free) another container.
+            let slot = match kv.find(shard, hash, key) {
+                Some(i) if !is_expired(kv.slot(shard, i), now) => {
+                    if (*kv.slot(shard, i)).kind != kind {
+                        Err(KvError::WrongType)
+                    } else {
+                        Ok(Some(i))
+                    }
+                }
+                Some(i) if create => {
+                    let s = kv.slot(shard, i);
+                    kv.release_value(shard, s);
+                    kv.set_expiry(shard, s, 0);
+                    kv.write_val_as(s, ListVal::new(pool.new_owner()));
+                    (*s).kind = kind;
+                    Ok(Some(i))
+                }
+                None if create => {
+                    let lv = ListVal::new(pool.new_owner());
+                    kv.insert_new(shard, hash, key, as_bytes(&lv), kind, 0, now).map(Some)
+                }
+                _ => Ok(None),
+            };
+            match slot {
+                Err(e) => Err(e),
+                Ok(None) => Ok(None),
+                Ok(Some(i)) => {
+                    let s = kv.slot(shard, i);
+                    let mut lv: ListVal = kv.read_val_as(s);
+                    let r = {
+                        let _p = kv.pool_lock(&pool, true);
+                        f(&kv, &mut lv)
+                    };
+                    kv.write_val_as(s, lv);
+                    (*s).last_access.store(now, Relaxed);
+                    if lv.count == 0 {
+                        kv.remove_at(shard, i);
+                    }
+                    r.map(Some)
+                }
+            }
+        }
+    };
+    result.unwrap_or_else(|e| e.raise())
+}
+
+fn hpool(kv: &Kv) -> Pool {
+    kv.hpool
+}
+
 fn rate_limit_core(key: &str, capacity: i32, per: Interval, cost: i32) -> bucket::RateLimit {
     if capacity < 1 {
         raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: capacity must be at least 1", None);
@@ -248,13 +375,15 @@ const VERIFY_GLOBAL_MAX_SHARDS: u32 = 150;
 struct Accounting {
     live: i64,
     zset_elements: u64,
-    owners: std::collections::HashSet<u64>,
+    hash_elements: u64,
+    /// (kind, container id): ids are unique per element pool, not across pools.
+    owners: std::collections::HashSet<(u32, u64)>,
     duplicate_owner: bool,
 }
 
 impl Accounting {
-    fn owner(&mut self, id: u64) {
-        if !self.owners.insert(id) {
+    fn owner(&mut self, kind: u32, id: u64) {
+        if !self.owners.insert((kind, id)) {
             self.duplicate_owner = true;
         }
     }
@@ -290,6 +419,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
         let fixed_size = match (*s).kind {
             KIND_BUCKET => Some(bucket::VAL_SIZE),
             KIND_ZSET => Some(std::mem::size_of::<ZsetVal>()),
+            KIND_HASH => Some(std::mem::size_of::<ListVal>()),
             _ => None,
         };
         if fixed_size.is_some_and(|n| n != (*s).val_len as usize) {
@@ -314,7 +444,19 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
                 return Some(format!("sorted set in slot {i} is empty"));
             }
             acc.zset_elements += zv.count as u64;
-            acc.owner(zv.zid);
+            acc.owner(KIND_ZSET, zv.zid);
+        }
+        if (*s).kind == KIND_HASH {
+            let hv: ListVal = kv.read_val_as(s);
+            let _h = kv.hash_lock(false);
+            if let Err(e) = kv.hash_check(&hv) {
+                return Some(format!("hash in slot {i}: {e}"));
+            }
+            if hv.count == 0 {
+                return Some(format!("hash in slot {i} is empty"));
+            }
+            acc.hash_elements += hv.count as u64;
+            acc.owner(KIND_HASH, hv.owner);
         }
     }
     let sh = kv.shard(shard);
@@ -782,6 +924,70 @@ mod kv {
         result.unwrap_or_else(|e| e.raise())
     }
 
+    // ------------------------------------------------------------------ hashes
+
+    /// Sets `field` of the hash `key` to `value`, creating the hash if needed.
+    /// Returns true if the field is new.
+    #[pg_extern]
+    fn hset(key: &str, field: &str, value: &str) -> bool {
+        let kv = super::kv();
+        kv.check_hash_field(field.as_bytes(), Some(value.as_bytes()));
+        let added = list_write(key, KIND_HASH, true, hpool, |kv, hv| unsafe {
+            kv.hash_set(hv, field.as_bytes(), value.as_bytes())
+        })
+        .unwrap_or(false);
+        unsafe { (*kv.hdr).sets.fetch_add(1, Relaxed) };
+        added
+    }
+
+    /// The value of `field`, or NULL when the hash or the field is missing.
+    #[pg_extern]
+    fn hget(key: &str, field: &str) -> Option<String> {
+        list_read(key, KIND_HASH, hpool, |kv, hv| unsafe {
+            kv.hash_find(hv, field.as_bytes()).map(|n| kv.hash_value_string(n)).transpose()
+        })
+        .flatten()
+    }
+
+    /// Removes `field`; an emptied hash is deleted, as in Redis. Returns
+    /// whether the field existed.
+    #[pg_extern]
+    fn hdel(key: &str, field: &str) -> bool {
+        list_write(key, KIND_HASH, false, hpool, |kv, hv| unsafe { Ok(kv.hash_del(hv, field.as_bytes())) })
+            .unwrap_or(false)
+    }
+
+    /// All fields and values, in the order the fields were added.
+    #[pg_extern]
+    fn hgetall(key: &str) -> TableIterator<'static, (name!(field, String), name!(value, String))> {
+        let rows = list_read(key, KIND_HASH, hpool, |kv, hv| unsafe { kv.hash_all(hv) }).unwrap_or_default();
+        TableIterator::new(rows)
+    }
+
+    /// Adds `delta` to the integer value of `field` (a missing field or hash
+    /// starts at 0) and returns the result. Raises 22P02 if the value is not
+    /// an integer and 22003 on overflow, like kv.incr.
+    #[pg_extern]
+    fn hincrby(key: &str, field: &str, delta: default!(i64, 1)) -> i64 {
+        let kv = super::kv();
+        kv.check_hash_field(field.as_bytes(), None);
+        list_write(key, KIND_HASH, true, hpool, |kv, hv| unsafe { kv.hash_incr(hv, field.as_bytes(), delta) })
+            .unwrap_or(delta)
+    }
+
+    /// Number of fields (0 when the key does not exist).
+    #[pg_extern]
+    fn hlen(key: &str) -> i64 {
+        list_read(key, KIND_HASH, hpool, |_, hv| Ok(hv.count as i64)).unwrap_or(0)
+    }
+
+    /// Whether the hash `key` has `field`.
+    #[pg_extern]
+    fn hexists(key: &str, field: &str) -> bool {
+        list_read(key, KIND_HASH, hpool, |kv, hv| unsafe { Ok(kv.hash_find(hv, field.as_bytes()).is_some()) })
+            .unwrap_or(false)
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -853,22 +1059,28 @@ $$;
                     break;
                 }
             }
-            if problem.is_none() {
+            let pools = [
+                ("sorted-set", kv.zpool, acc.zset_elements),
+                ("hash", kv.hpool, acc.hash_elements),
+            ];
+            for (name, pool, held) in pools {
+                if problem.is_some() {
+                    break;
+                }
                 let used = {
-                    let _z = kv.zset_lock(false);
-                    unsafe { kv.zpool.check() }
+                    let _p = kv.pool_lock(&pool, false);
+                    unsafe { pool.check() }
                 };
                 problem = match used {
-                    Err(p) => Some(format!("sorted-set element pool is inconsistent: {p}")),
-                    Ok(used) if global && used as u64 != acc.zset_elements => Some(format!(
-                        "sorted-set element pool has {used} nodes in use but the sorted sets hold {}",
-                        acc.zset_elements
+                    Err(p) => Some(format!("{name} element pool is inconsistent: {p}")),
+                    Ok(used) if global && used as u64 != held => Some(format!(
+                        "{name} element pool has {used} nodes in use but the containers hold {held}"
                     )),
-                    Ok(_) if global && acc.duplicate_owner => {
-                        Some("two sorted sets share one element-pool id".to_string())
-                    }
                     Ok(_) => None,
                 };
+            }
+            if problem.is_none() && global && acc.duplicate_owner {
+                problem = Some("two containers of one type share an element-pool id".to_string());
             }
             drop(all);
         }
@@ -901,6 +1113,8 @@ $$;
             name!(locks_fullest_shard, i64),
             name!(lock_capacity_per_shard, i64),
             name!(lock_rejections, i64),
+            name!(hash_fields, i64),
+            name!(hash_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -915,6 +1129,10 @@ $$;
         let zset_members = {
             let _z = kv.zset_lock(false);
             (unsafe { kv.zset_used() }) as i64
+        };
+        let hash_fields = {
+            let _h = kv.hash_lock(false);
+            (unsafe { kv.hpool.used() }) as i64
         };
         let h = unsafe { &*kv.hdr };
         TableIterator::once((
@@ -932,6 +1150,8 @@ $$;
             locks_fullest,
             kv.g.lock_cap_per_shard as i64,
             h.lock_rejections.load(Relaxed) as i64,
+            hash_fields,
+            kv.g.hpool.nodes as i64,
         ))
     }
 }
@@ -1078,6 +1298,30 @@ pub extern "C-unwind" fn _PG_init() {
     );
 
     define_int(
+        c"pg_kv.max_hash_fields",
+        c"Total hash fields across all hashes (0 disables hashes).",
+        c"Fields come from one shared pool sized at server start; hset fails with 54000 when it is full.",
+        &MAX_HASH_FIELDS,
+        0,
+        i32::MAX / 4,
+    );
+    define_int(
+        c"pg_kv.max_hash_field_bytes",
+        c"Maximum hash field name size in bytes.",
+        c"Every hash pool node reserves this many bytes for the field name.",
+        &MAX_HASH_FIELD_BYTES,
+        1,
+        65535,
+    );
+    define_int(
+        c"pg_kv.max_hash_value_bytes",
+        c"Maximum hash field value size in bytes.",
+        c"Every hash pool node reserves this many bytes for the value (at least 32, so any kv.hincrby result fits).",
+        &MAX_HASH_VALUE_BYTES,
+        32,
+        65535,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -1119,6 +1363,7 @@ pub mod pg_test {
             "pg_kv.max_entries=1024",
             "pg_kv.shards=4",
             "pg_kv.max_zset_members=512",
+            "pg_kv.max_hash_fields=256",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }
