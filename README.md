@@ -302,6 +302,35 @@ Then, in either case:
 - **Fixed-size slots and pools.** Memory is preallocated and does not grow; oversized keys, values, members or fields raise an error, and a full element pool refuses new elements instead of evicting live ones.
 - **One keyspace per cluster.** The shared memory is shared by every database on the server. Installing the extension in two databases gives both the same keys, so prefix keys per application or tenant.
 
+## Monitoring
+
+```sql
+SELECT * FROM kv.stats();          -- one row: counters, gauges, capacities, memory
+SELECT * FROM kv.stats_by_type();  -- keys, elements and bytes per kind of key
+SELECT kv.stats_reset();           -- owner-only: zero the counters
+```
+
+`kv.stats()` columns (new columns are only ever appended, so `SELECT *` consumers keep working):
+
+| Column | Kind | Meaning |
+|---|---|---|
+| `entries` / `capacity` | gauge | live keys of every kind / maximum keys |
+| `hits`, `misses` | counter | reads that found / did not find a key |
+| `sets` | counter | successful writes |
+| `evictions` | counter | live keys evicted to make room |
+| `expired`, `expired_reclaimed` | counter | expired keys reclaimed (the same value; `expired_reclaimed` is the clearer name) |
+| `sweeper_runs` | counter | completed sweeper passes |
+| `locks`, `locks_fullest_shard`, `lock_capacity_per_shard` | gauge | locks held, in the fullest shard, and the per-shard quota |
+| `lock_rejections` | counter | `kv.lock` calls refused by the quota |
+| `zset_members` / `zset_capacity`, `hash_fields` / `hash_capacity`, `set_members` / `set_capacity` | gauge | element pool usage and size |
+| `memory_used` | gauge | bytes held by live keys and elements (occupied slots and pool nodes) |
+| `memory_total`, `shmem_bytes` | gauge | bytes of shared memory reserved by pg_kv |
+| `stats_reset` | timestamptz | when the counters were last reset (server start or `kv.stats_reset()`) |
+
+`kv.stats()` reads per-shard counters under shared locks and is cheap. `kv.stats_by_type()` scans every slot, O(`pg_kv.max_entries`), so poll it at monitoring intervals, not per request.
+
+For Prometheus, [`docs/monitoring/postgres_exporter-queries.yaml`](docs/monitoring/postgres_exporter-queries.yaml) maps both functions to metrics for `postgres_exporter`'s custom queries. The cache is per server: scrape the primary and every standby separately.
+
 ## Access control
 
 - **Who can use the cache:** a role needs `USAGE` on schema `kv`. PostgreSQL does not give `PUBLIC` access to new schemas, so grant it explicitly:
@@ -314,6 +343,7 @@ Then, in either case:
   - `kv.flush()` empties the whole cluster's cache.
   - `kv.verify()` scans all of it. With up to 150 shards it holds every shard lock (shared) for the whole check, so writers wait for it.
   - `kv.force_unlock()` breaks any lock.
+  - `kv.stats_reset()` zeroes the statistics counters.
 
   They are revoked from `PUBLIC` and callable by the extension owner only. Use `GRANT EXECUTE ON FUNCTION kv.flush() TO ...` to allow others.
 

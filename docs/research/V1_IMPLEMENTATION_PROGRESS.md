@@ -20,7 +20,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 2 Hash | `feat/hash-data-type` | yes | yes | yes | yes (4621f8e) | yes | **no** (awaiting authorization) | no |
 | 3 Set | `feat/set-data-type` | yes | yes | yes | yes (f9d17fc) | yes | **no** (awaiting authorization) | no |
 | 4 bytea/jsonb | `feat/binary-json-values` | yes | yes | yes | yes (752e34f) | yes | **no** (awaiting authorization) | no |
-| 5 observability | — | no | | | | | | |
+| 5 observability | `feat/observability` | in progress | | | | | | |
 | V verify-global | — | no | | | | | | |
 | 6A–6F probabilistic | — | no (D6 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
@@ -35,6 +35,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | D4 | bytea/jsonb: separate `set_bytea`/`get_bytea`/`set_jsonb`/`get_jsonb` | approved 2026-12-06 |
 | D6 | HLL p = 14 with an explicit total capacity/memory budget; full region = clear SQL error | approved 2026-12-06 |
 | D7 | Hash (50 000 fields) and Set (100 000 members) enabled by default | approved 2026-12-06 |
+| D8 | Probabilistic structures: one fixed region per type, capacity GUC default 0, full region = 54000, no eviction | approved 2026-12-07 |
 
 ## Test results log
 

@@ -499,3 +499,20 @@ fn jsonb_keeps_jsonb_semantics() {
     yes("SELECT kv.del('tj:a')");
     verify();
 }
+
+// ---------------------------------------------------------- observability
+
+#[pg_test]
+fn stats_by_type_matches_stats() {
+    Spi::run("SELECT kv.hset('to:h', 'f' || i, 'v') FROM generate_series(1, 4) i").unwrap();
+    Spi::run("SELECT kv.sadd('to:s', 'm')").unwrap();
+    yes("SELECT (SELECT sum(keys) FROM kv.stats_by_type()) = (SELECT entries FROM kv.stats())");
+    yes("SELECT (SELECT sum(memory_bytes) FROM kv.stats_by_type()) = (SELECT memory_used FROM kv.stats())");
+    yes("SELECT (SELECT sum(elements) FROM kv.stats_by_type()) = \
+         (SELECT zset_members + hash_fields + set_members FROM kv.stats())");
+    yes("SELECT elements >= 4 FROM kv.stats_by_type() WHERE kind = 'hash'");
+    Spi::run("SELECT kv.stats_reset()").unwrap();
+    yes("SELECT hits = 0 AND sets = 0 AND stats_reset IS NOT NULL FROM kv.stats()");
+    yes("SELECT kv.del('to:h')");
+    yes("SELECT kv.del('to:s')");
+}

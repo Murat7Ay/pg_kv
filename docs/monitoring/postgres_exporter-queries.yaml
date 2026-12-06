@@ -1,0 +1,45 @@
+# pg_kv metrics for prometheus-community/postgres_exporter, in its custom
+# queries format (pass with --extend.query-path=this-file). The exporter's
+# role needs USAGE on schema kv; kv.stats() and kv.stats_by_type() are
+# executable by PUBLIC. kv.stats_by_type() scans every shard (O(max_entries)):
+# keep the scrape interval at 15 s or more on large caches.
+#
+# Counters are cumulative since kv.stats_reset() / server start: use rate()
+# in Prometheus. The cache is per server, so scrape every node (primary and
+# standbys) separately.
+pg_kv:
+  query: |
+    SELECT entries, capacity, hits, misses, sets, evictions, expired_reclaimed,
+           sweeper_runs, lock_rejections, locks, locks_fullest_shard,
+           lock_capacity_per_shard, zset_members, zset_capacity, hash_fields,
+           hash_capacity, set_members, set_capacity, memory_used, memory_total
+    FROM kv.stats()
+  metrics:
+    - entries:                 {usage: GAUGE,   description: "Live keys (all kinds)"}
+    - capacity:                {usage: GAUGE,   description: "Maximum keys (pg_kv.max_entries, rounded up per shard)"}
+    - hits:                    {usage: COUNTER, description: "Reads that found a key"}
+    - misses:                  {usage: COUNTER, description: "Reads that found no key"}
+    - sets:                    {usage: COUNTER, description: "Successful writes"}
+    - evictions:               {usage: COUNTER, description: "Live keys evicted to make room (sampled LRU)"}
+    - expired_reclaimed:       {usage: COUNTER, description: "Expired keys reclaimed by the sweeper or on demand"}
+    - sweeper_runs:            {usage: COUNTER, description: "Completed sweeper passes"}
+    - lock_rejections:         {usage: COUNTER, description: "kv.lock calls refused by the per-shard lock quota"}
+    - locks:                   {usage: GAUGE,   description: "Lock keys"}
+    - locks_fullest_shard:     {usage: GAUGE,   description: "Locks in the fullest shard"}
+    - lock_capacity_per_shard: {usage: GAUGE,   description: "Lock quota per shard"}
+    - zset_members:            {usage: GAUGE,   description: "Sorted-set members in use"}
+    - zset_capacity:           {usage: GAUGE,   description: "Sorted-set member pool size"}
+    - hash_fields:             {usage: GAUGE,   description: "Hash fields in use"}
+    - hash_capacity:           {usage: GAUGE,   description: "Hash field pool size"}
+    - set_members:             {usage: GAUGE,   description: "Set members in use"}
+    - set_capacity:            {usage: GAUGE,   description: "Set member pool size"}
+    - memory_used:             {usage: GAUGE,   description: "Bytes held by live keys and elements"}
+    - memory_total:            {usage: GAUGE,   description: "Bytes of shared memory reserved by pg_kv"}
+
+pg_kv_type:
+  query: "SELECT kind, keys, elements, memory_bytes FROM kv.stats_by_type()"
+  metrics:
+    - kind:         {usage: LABEL, description: "Value kind"}
+    - keys:         {usage: GAUGE, description: "Keys of this kind"}
+    - elements:     {usage: GAUGE, description: "Container elements of this kind"}
+    - memory_bytes: {usage: GAUGE, description: "Bytes held by keys and elements of this kind"}

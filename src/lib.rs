@@ -379,6 +379,34 @@ fn canonical_jsonb(text: &str) -> String {
     }
 }
 
+/// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        KIND_STRING => "string",
+        KIND_BUCKET => "rate_limit",
+        KIND_ZSET => "sorted_set",
+        KIND_LOCK => "lock",
+        KIND_HASH => "hash",
+        KIND_SET => "set",
+        KIND_BYTES => "bytea",
+        KIND_JSON => "jsonb",
+        _ => "unknown",
+    }
+}
+
+/// Bytes held by live data: occupied slots plus pool nodes in use. Indexes,
+/// headers and free slots are the rest of `memory_total`.
+fn memory_used(kv: &Kv, entries: i64, zset: i64, hash: i64, set: i64) -> i64 {
+    entries * kv.g.slot_size as i64
+        + zset * kv.g.zpool.node_size as i64
+        + hash * kv.g.hpool.node_size as i64
+        + set * kv.g.spool.node_size as i64
+}
+
+fn timestamptz(ts: i64) -> Option<TimestampWithTimeZone> {
+    TimestampWithTimeZone::try_from(ts).ok()
+}
+
 fn rate_limit_core(key: &str, capacity: i32, per: Interval, cost: i32) -> bucket::RateLimit {
     if capacity < 1 {
         raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: capacity must be at least 1", None);
@@ -1197,6 +1225,7 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
 REVOKE EXECUTE ON FUNCTION kv.flush() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kv.verify() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kv.force_unlock(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kv.stats_reset() FROM PUBLIC;
 
 DO $$
 BEGIN
@@ -1286,6 +1315,10 @@ $$;
         acc.live
     }
 
+    /// Counters, gauges and capacities in one row. Columns are only ever
+    /// appended, so `SELECT *` consumers keep working across versions.
+    /// Counters (hits .. lock_rejections, expired_reclaimed, sweeper_runs) are
+    /// cumulative since `stats_reset`; the rest are current values.
     #[pg_extern]
     fn stats() -> TableIterator<
         'static,
@@ -1308,6 +1341,11 @@ $$;
             name!(hash_capacity, i64),
             name!(set_members, i64),
             name!(set_capacity, i64),
+            name!(expired_reclaimed, i64),
+            name!(sweeper_runs, i64),
+            name!(memory_used, i64),
+            name!(memory_total, i64),
+            name!(stats_reset, Option<TimestampWithTimeZone>),
         ),
     > {
         let kv = super::kv();
@@ -1351,7 +1389,73 @@ $$;
             kv.g.hpool.nodes as i64,
             set_members,
             kv.g.spool.nodes as i64,
+            h.expired.load(Relaxed) as i64,
+            h.sweeper_runs.load(Relaxed) as i64,
+            memory_used(&kv, entries, zset_members, hash_fields, set_members),
+            kv.g.total as i64,
+            timestamptz(h.stats_reset.load(Relaxed)),
         ))
+    }
+
+    /// One row per kind of key: how many keys, how many container elements
+    /// (sorted-set members, hash fields, set members) and the bytes they hold
+    /// (slots plus pool nodes). Scans every shard under its shared lock, so it
+    /// costs O(pg_kv.max_entries); poll it at monitoring intervals, not per
+    /// request. Every kind is always listed, with zeros when absent.
+    #[pg_extern]
+    fn stats_by_type() -> TableIterator<
+        'static,
+        (name!(kind, String), name!(keys, i64), name!(elements, i64), name!(memory_bytes, i64)),
+    > {
+        let kv = super::kv();
+        let n = KIND_MAX as usize + 1;
+        let (mut keys, mut elements) = (vec![0i64; n], vec![0i64; n]);
+        for shard in 0..kv.g.nshards {
+            let _g = kv.lock(shard, false);
+            unsafe {
+                for i in 0..kv.g.slots_per_shard {
+                    let s = kv.slot(shard, i);
+                    if (*s).state != LIVE || (*s).kind > KIND_MAX {
+                        continue;
+                    }
+                    let k = (*s).kind as usize;
+                    keys[k] += 1;
+                    elements[k] += match (*s).kind {
+                        KIND_ZSET => kv.read_val_as::<ZsetVal>(s).count as i64,
+                        KIND_HASH | KIND_SET => kv.read_val_as::<ListVal>(s).count as i64,
+                        _ => 0,
+                    };
+                }
+            }
+        }
+        let node = |kind: u32| match kind {
+            KIND_ZSET => kv.g.zpool.node_size,
+            KIND_HASH => kv.g.hpool.node_size,
+            KIND_SET => kv.g.spool.node_size,
+            _ => 0,
+        } as i64;
+        let rows: Vec<_> = (0..=KIND_MAX)
+            .map(|kind| {
+                let k = kind as usize;
+                (
+                    kind_name(kind).to_string(),
+                    keys[k],
+                    elements[k],
+                    keys[k] * kv.g.slot_size as i64 + elements[k] * node(kind),
+                )
+            })
+            .collect();
+        TableIterator::new(rows)
+    }
+
+    /// Resets the cumulative counters of `kv.stats()` (hits, misses, sets,
+    /// evictions, expired, lock_rejections, sweeper_runs) and sets
+    /// `stats_reset` to now. Gauges and capacities are not affected.
+    /// Owner-only, like kv.flush().
+    #[pg_extern]
+    fn stats_reset() {
+        let kv = super::kv();
+        unsafe { (*kv.hdr).reset_counters(pg_sys::GetCurrentTimestamp()) };
     }
 }
 
@@ -1417,6 +1521,7 @@ pub extern "C-unwind" fn pg_kv_sweeper_main(_arg: pg_sys::Datum) {
                 start = next;
             }
         }
+        unsafe { (*kv.hdr).sweeper_runs.fetch_add(1, Relaxed) };
     }
 }
 

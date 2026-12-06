@@ -7,6 +7,11 @@
 - Hashes: `kv.hset`, `kv.hget`, `kv.hdel`, `kv.hgetall`, `kv.hincrby`, `kv.hlen`, `kv.hexists`. Fields come from a preallocated pool, `pg_kv.max_hash_fields` (default 50 000), with names up to `pg_kv.max_hash_field_bytes` (64) and values up to `pg_kv.max_hash_value_bytes` (256). A full pool fails with `54000` and never evicts. With the defaults, shared memory grows by about 18 MB.
 - Sets: `kv.sadd`, `kv.srem`, `kv.sismember`, `kv.smembers`, `kv.scard`. Members come from a preallocated pool, `pg_kv.max_set_members` (default 100 000) of up to `pg_kv.max_set_member_bytes` (64). A full pool fails with `54000` and never evicts. With the defaults, shared memory grows by about 10 MB.
 - Binary and JSON values: `kv.set_bytea(key, bytea, ttl)` / `kv.get_bytea(key)` (binary-safe) and `kv.set_jsonb(key, jsonb, ttl)` / `kv.get_jsonb(key)` (stored as canonical jsonb text, so jsonb semantics are kept exactly). They are separate kinds: `kv.get` on them, or `kv.get_bytea` on text, raises `WRONGTYPE`. `kv.set` and `kv.get` are unchanged.
+- Observability:
+  - `kv.stats()` gains `expired_reclaimed`, `sweeper_runs`, `memory_used`, `memory_total` and `stats_reset`.
+  - `kv.stats_by_type()`: keys, elements and bytes per kind.
+  - Owner-only `kv.stats_reset()` zeroes the counters, not the gauges.
+  - `docs/monitoring/postgres_exporter-queries.yaml` maps them to Prometheus metrics.
 - `kv.stats()` gains `hash_fields`, `hash_capacity`, `set_members` and `set_capacity`, appended after the existing columns.
 
 - `kv.set_nx(key, value, ttl)` and `kv.set_xx(key, value, ttl)`: Redis `SET NX` / `SET XX`. They return whether the value was stored. `kv.set` is unchanged.

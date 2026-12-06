@@ -36,6 +36,7 @@ step "functional: sorted sets";   psql_in "$PG" -q -f /test/zset.sql 2>&1 | grep
 step "functional: hashes";        psql_in "$PG" -q -f /test/hash.sql 2>&1 | grep -E 'match the SQL|hash OK'
 step "functional: sets";          psql_in "$PG" -q -f /test/set.sql 2>&1 | grep -E 'match the SQL|set OK'
 step "functional: bytea and jsonb";  psql_in "$PG" -q -f /test/typed.sql | grep "typed OK"
+step "functional: statistics";     psql_in "$PG" -q -f /test/stats.sql | grep "stats OK"
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
 step "stress: strings + locks + sorted sets + hashes + sets mixed (32 clients, 20 s), kv.verify() running concurrently"

@@ -17,7 +17,7 @@ use crate::pool::{Pool, PoolGeom};
 use crate::list::{self, LNode, ListVal};
 use crate::zset::ZNode;
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0004;
+pub const MAGIC: u64 = 0x7067_6b76_0000_0005;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 /// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
@@ -61,6 +61,29 @@ pub struct Header {
     pub expired: AtomicU64,
     /// kv.lock calls refused because the key's shard was at its lock quota.
     pub lock_rejections: AtomicU64,
+    /// Completed passes of the sweeper over every shard.
+    pub sweeper_runs: AtomicU64,
+    /// When the counters were last reset (PostgreSQL TimestampTz: segment
+    /// creation or `kv.stats_reset()`).
+    pub stats_reset: AtomicI64,
+}
+
+impl Header {
+    /// Zeroes the cumulative counters (not the gauges, which are recomputed).
+    pub fn reset_counters(&self, at: i64) {
+        for c in [
+            &self.hits,
+            &self.misses,
+            &self.sets,
+            &self.evictions,
+            &self.expired,
+            &self.lock_rejections,
+            &self.sweeper_runs,
+        ] {
+            c.store(0, Relaxed);
+        }
+        self.stats_reset.store(at, Relaxed);
+    }
 }
 
 /// Per-shard bookkeeping, protected by the shard's LWLock.
@@ -383,6 +406,7 @@ impl Kv {
         if fresh {
             ptr::write_bytes(base, 0, g.total);
             (*kv.hdr).magic = MAGIC;
+            (*kv.hdr).stats_reset.store(pg_sys::GetCurrentTimestamp(), Relaxed);
             let mut seed = [0u8; 16];
             if !pg_sys::pg_strong_random(seed.as_mut_ptr().cast(), seed.len()) {
                 // No strong randomness: fall back to the clock and pid. Weaker
