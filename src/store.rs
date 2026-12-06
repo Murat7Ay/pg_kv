@@ -15,12 +15,18 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use crate::zset::{Node, ZHeader};
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0002;
+pub const MAGIC: u64 = 0x7067_6b76_0000_0003;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 
-pub const EMPTY: u32 = 0;
-pub const LIVE: u32 = 1;
+pub const EMPTY: u16 = 0;
+pub const LIVE: u16 = 1;
+
+/// Slot flag: the entry is never evicted (locks taken with `kv.lock`). Pinned
+/// entries always carry a TTL, so expiry still reclaims them. Any write that
+/// replaces the value clears the flag.
+pub const FLAG_PINNED: u16 = 1;
+pub const FLAGS_KNOWN: u16 = FLAG_PINNED;
 
 /// Value kinds. As in Redis, an operation on a key holding another kind fails
 /// with WRONGTYPE, while `set` and `del` work on any kind.
@@ -51,7 +57,8 @@ pub struct Shard {
 /// Slot header; the key bytes follow it, then the value bytes at `key_max`.
 #[repr(C)]
 pub struct Slot {
-    pub state: u32,
+    pub state: u16,
+    pub flags: u16,
     pub key_len: u32,
     pub val_len: u32,
     pub kind: u32,
@@ -190,6 +197,8 @@ pub enum KvError {
     Overflow,
     PoolFull,
     NotANumber,
+    /// The shard is at capacity and holds only pinned (non-evictable) entries.
+    ShardPinned,
 }
 
 impl KvError {
@@ -211,6 +220,11 @@ impl KvError {
             KvError::NotANumber => {
                 raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: resulting score is not a number", None)
             }
+            KvError::ShardPinned => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "pg_kv: no room for a new key: its shard is full of locks, which are never evicted",
+                Some("Raise pg_kv.max_entries (requires a restart), release locks, or use shorter lock TTLs."),
+            ),
         }
     }
 }
@@ -362,7 +376,12 @@ impl Kv {
     }
 
     /// Changes a live slot's expiry and keeps the shard's `ttl_count` in step.
+    /// Removing the TTL also unpins the entry: a pinned entry without expiry
+    /// could never be reclaimed.
     pub unsafe fn set_expiry(&self, shard: u32, s: *mut Slot, expire_at: i64) {
+        if expire_at == 0 {
+            (*s).flags &= !FLAG_PINNED;
+        }
         let sh = self.shard(shard);
         match ((*s).expire_at != 0, expire_at != 0) {
             (false, true) => (*sh).ttl_count += 1,
@@ -382,6 +401,7 @@ impl Kv {
             self.zset_free_locked(s);
         }
         (*s).kind = KIND_STRING;
+        (*s).flags = 0;
     }
 
     unsafe fn copy_slot(&self, src: *mut Slot, dst: *mut Slot) {
@@ -464,15 +484,16 @@ impl Kv {
         removed
     }
 
-    /// Sampled LRU: evict the least recently used of the next few live entries.
-    unsafe fn evict_one(&self, shard: u32) {
+    /// Sampled LRU: evict the least recently used of the next few live entries
+    /// that are not pinned. Returns false when every live entry is pinned.
+    unsafe fn evict_one(&self, shard: u32) -> bool {
         let sh = self.shard(shard);
         let mut i = (*sh).hand % self.g.slots_per_shard;
         let mut victim: Option<(u32, i64)> = None;
         let mut sampled = 0;
         for _ in 0..self.g.slots_per_shard {
             let s = self.slot(shard, i);
-            if (*s).state == LIVE {
+            if (*s).state == LIVE && (*s).flags & FLAG_PINNED == 0 {
                 let t = (*s).last_access.load(Relaxed);
                 if victim.map_or(true, |(_, vt)| t < vt) {
                     victim = Some((i, t));
@@ -485,15 +506,21 @@ impl Kv {
             i = self.next(i);
         }
         (*sh).hand = i;
-        if let Some((idx, _)) = victim {
-            self.remove_at(shard, idx);
-            (*self.hdr).evictions.fetch_add(1, Relaxed);
+        match victim {
+            Some((idx, _)) => {
+                self.remove_at(shard, idx);
+                (*self.hdr).evictions.fetch_add(1, Relaxed);
+                true
+            }
+            None => false,
         }
     }
 
     /// Inserts a key known to be absent and returns its slot index. Needs the
     /// shard's exclusive lock and must not be called with the sorted-set lock
-    /// held, since making room may free an evicted sorted set.
+    /// held, since making room may free an evicted sorted set. Fails, leaving
+    /// the shard unchanged apart from purged expired entries, when the shard is
+    /// full and nothing in it can be evicted.
     pub unsafe fn insert_new(
         &self,
         shard: u32,
@@ -503,13 +530,13 @@ impl Kv {
         kind: u32,
         expire_at: i64,
         now: i64,
-    ) -> u32 {
+    ) -> Result<u32, KvError> {
         let sh = self.shard(shard);
         if (*sh).count >= self.g.cap_per_shard {
             self.purge_expired(shard, now);
         }
-        if (*sh).count >= self.g.cap_per_shard {
-            self.evict_one(shard);
+        if (*sh).count >= self.g.cap_per_shard && !self.evict_one(shard) {
+            return Err(KvError::ShardPinned);
         }
         let mut i = self.home(hash);
         while (*self.slot(shard, i)).state != EMPTY {
@@ -517,6 +544,7 @@ impl Kv {
         }
         let s = self.slot(shard, i);
         (*s).state = LIVE;
+        (*s).flags = 0; // the slot may hold stale flags from its previous entry
         (*s).kind = kind;
         (*s).key_len = key.len() as u32;
         (*s).hash = hash;
@@ -526,11 +554,19 @@ impl Kv {
         ptr::copy_nonoverlapping(key.as_ptr(), (s as *mut u8).add(size_of::<Slot>()), key.len());
         self.write_val(s, val);
         (*sh).count += 1;
-        i
+        Ok(i)
     }
 
     /// `set`: stores a string, replacing a value of any kind and its TTL.
-    pub unsafe fn upsert_string(&self, shard: u32, hash: u64, key: &[u8], val: &[u8], expire_at: i64, now: i64) {
+    pub unsafe fn upsert_string(
+        &self,
+        shard: u32,
+        hash: u64,
+        key: &[u8],
+        val: &[u8],
+        expire_at: i64,
+        now: i64,
+    ) -> Result<u32, KvError> {
         match self.find(shard, hash, key) {
             Some(i) => {
                 let s = self.slot(shard, i);
@@ -538,10 +574,9 @@ impl Kv {
                 self.write_val(s, val);
                 self.set_expiry(shard, s, expire_at);
                 (*s).last_access.store(now, Relaxed);
+                Ok(i)
             }
-            None => {
-                self.insert_new(shard, hash, key, val, KIND_STRING, expire_at, now);
-            }
+            None => self.insert_new(shard, hash, key, val, KIND_STRING, expire_at, now),
         }
     }
 

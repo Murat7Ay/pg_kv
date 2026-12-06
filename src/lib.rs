@@ -9,6 +9,7 @@
 //! and sorted sets (`kv.zadd`, `kv.zrank`, ...). See `store.rs` for the layout.
 
 mod bucket;
+mod lock;
 mod store;
 mod zset;
 
@@ -20,8 +21,10 @@ use std::ffi::CStr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+use lock::SetCond;
 use store::{
-    as_bytes, hash_key, is_expired, raise, Geometry, Kv, KvError, KIND_STRING, KIND_ZSET, LIVE,
+    as_bytes, hash_key, is_expired, raise, Geometry, Kv, KvError, EMPTY, FLAGS_KNOWN, FLAG_PINNED, KIND_BUCKET,
+    KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -143,7 +146,7 @@ fn zset_upsert(key: &str, member: &str, f: impl FnOnce(Option<f64>) -> f64) -> (
                 }
                 None => {
                     let zv = ZsetVal::new(kv.new_zid());
-                    Ok(kv.insert_new(shard, hash, key, as_bytes(&zv), KIND_ZSET, 0, now))
+                    kv.insert_new(shard, hash, key, as_bytes(&zv), KIND_ZSET, 0, now)
                 }
             };
             slot.and_then(|i| {
@@ -196,6 +199,43 @@ fn micros_to_ms(us: i64) -> i64 {
     (us + 999) / 1000
 }
 
+/// Runs `f` on `key`'s shard under its exclusive lock, with `now` read after the
+/// lock is held, and raises any `KvError` once the lock is released.
+fn with_key_locked<R>(key: &[u8], f: impl FnOnce(&Kv, u32, u64, i64) -> Result<R, KvError>) -> R {
+    let kv = kv();
+    let hash = hash_key(key);
+    let shard = kv.shard_of(hash);
+    let result = {
+        let _g = kv.lock(shard, true);
+        f(&kv, shard, hash, now())
+    };
+    result.unwrap_or_else(|e| e.raise())
+}
+
+/// Shared body of set_nx, set_xx and lock.
+fn set_cond_core(key: &str, value: &str, ttl: Option<Interval>, cond: SetCond, pin: bool) -> bool {
+    let kv = kv();
+    let (key, val) = (key.as_bytes(), value.as_bytes());
+    kv.check_sizes(key, Some(val));
+    let ttl_us = ttl.as_ref().map(interval_to_micros);
+    let done = with_key_locked(key, |kv, shard, hash, now| unsafe {
+        let expire_at = ttl_us.map_or(0, |t| now.saturating_add(t));
+        kv.set_cond(shard, hash, key, val, expire_at, now, cond, pin)
+    });
+    if done {
+        unsafe { (*kv.hdr).sets.fetch_add(1, Relaxed) };
+    }
+    done
+}
+
+/// Validates a lock token: non-empty and within pg_kv.max_value_bytes.
+fn check_token(kv: &Kv, key: &[u8], token: &str) {
+    if token.is_empty() {
+        raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: lock token must not be empty", None);
+    }
+    kv.check_sizes(key, Some(token.as_bytes()));
+}
+
 #[pg_schema]
 mod kv {
     use super::*;
@@ -215,10 +255,11 @@ mod kv {
         };
         let hash = hash_key(key);
         let shard = kv.shard_of(hash);
-        {
+        let result = {
             let _g = kv.lock(shard, true);
-            unsafe { kv.upsert_string(shard, hash, key, val, expire_at, now) };
-        }
+            unsafe { kv.upsert_string(shard, hash, key, val, expire_at, now) }
+        };
+        result.unwrap_or_else(|e| e.raise());
         unsafe { (*kv.hdr).sets.fetch_add(1, Relaxed) };
     }
 
@@ -290,6 +331,7 @@ mod kv {
                                 Some(None) => Err(KvError::Overflow),
                                 Some(Some(next)) => {
                                     kv.write_val(s, next.to_string().as_bytes());
+                                    (*s).flags = 0; // a rewritten value is no longer a lock
                                     (*s).last_access.store(now, Relaxed);
                                     Ok(next)
                                 }
@@ -306,13 +348,71 @@ mod kv {
                     }
                     None => {
                         let val = delta.to_string();
-                        kv.insert_new(shard, hash, key, val.as_bytes(), KIND_STRING, 0, now);
-                        Ok(delta)
+                        kv.insert_new(shard, hash, key, val.as_bytes(), KIND_STRING, 0, now).map(|_| delta)
                     }
                 }
             }
         };
         result.unwrap_or_else(|e| e.raise())
+    }
+
+    /// Redis SET NX: stores `value` only if `key` does not exist (no live key of
+    /// any kind). Returns whether it was stored.
+    #[pg_extern]
+    fn set_nx(key: &str, value: &str, ttl: default!(Option<Interval>, "NULL")) -> bool {
+        set_cond_core(key, value, ttl, SetCond::Nx, false)
+    }
+
+    /// Redis SET XX: stores `value` only if `key` exists (a live key of any kind,
+    /// which is replaced by the string). Returns whether it was stored.
+    #[pg_extern]
+    fn set_xx(key: &str, value: &str, ttl: default!(Option<Interval>, "NULL")) -> bool {
+        set_cond_core(key, value, ttl, SetCond::Xx, false)
+    }
+
+    // ------------------------------------------------------------------ locks
+
+    /// Takes the lock `key` for `token` if nobody holds it; it expires after
+    /// `ttl` unless extended. Lock entries are never evicted. Returns whether
+    /// the lock was acquired.
+    #[pg_extern]
+    fn lock(key: &str, token: &str, ttl: Interval) -> bool {
+        let kv = super::kv();
+        check_token(&kv, key.as_bytes(), token);
+        set_cond_core(key, token, Some(ttl), SetCond::Nx, true)
+    }
+
+    /// Releases the lock `key` if it is held by `token`. Returns whether it was
+    /// released; another owner's lock is never touched.
+    #[pg_extern]
+    fn unlock(key: &str, token: &str) -> bool {
+        let kv = super::kv();
+        let key = key.as_bytes();
+        if token.is_empty() {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: lock token must not be empty", None);
+        }
+        if key.len() > kv.g.key_max || token.len() > kv.g.val_max {
+            return false;
+        }
+        with_key_locked(key, |kv, shard, hash, now| unsafe { kv.unlock(shard, hash, key, token.as_bytes(), now) })
+    }
+
+    /// Resets the lock's expiry to `ttl` from now if it is held by `token`.
+    /// Returns whether it was extended; an expired lock cannot be extended.
+    #[pg_extern]
+    fn extend(key: &str, token: &str, ttl: Interval) -> bool {
+        let kv = super::kv();
+        let key = key.as_bytes();
+        let ttl_us = interval_to_micros(&ttl);
+        if token.is_empty() {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: lock token must not be empty", None);
+        }
+        if key.len() > kv.g.key_max || token.len() > kv.g.val_max {
+            return false;
+        }
+        with_key_locked(key, |kv, shard, hash, now| unsafe {
+            kv.extend(shard, hash, key, token.as_bytes(), now.saturating_add(ttl_us), now)
+        })
     }
 
     // ------------------------------------------------------------- any kind
@@ -616,10 +716,39 @@ $$;
                     let mut problem = None;
                     for i in 0..kv.g.slots_per_shard {
                         let s = kv.slot(shard, i);
-                        if (*s).state != LIVE {
+                        if (*s).state == EMPTY {
                             continue;
                         }
+                        if (*s).state != LIVE {
+                            problem = Some(format!("slot {i} has an unknown state {}", (*s).state));
+                            break;
+                        }
                         live += 1;
+                        if (*s).kind > KIND_ZSET {
+                            problem = Some(format!("slot {i} has an unknown kind {}", (*s).kind));
+                            break;
+                        }
+                        if (*s).flags & !FLAGS_KNOWN != 0 {
+                            problem = Some(format!("slot {i} has unknown flags {:#x}", (*s).flags));
+                            break;
+                        }
+                        if (*s).flags & FLAG_PINNED != 0 && ((*s).kind != KIND_STRING || (*s).expire_at == 0) {
+                            problem = Some(format!("slot {i} is a pinned entry that is not a string with a TTL"));
+                            break;
+                        }
+                        if (*s).key_len as usize > kv.g.key_max || (*s).val_len as usize > kv.g.val_max {
+                            problem = Some(format!("slot {i} has a key or value length beyond the slot size"));
+                            break;
+                        }
+                        let fixed_size = match (*s).kind {
+                            KIND_BUCKET => Some(bucket::VAL_SIZE),
+                            KIND_ZSET => Some(std::mem::size_of::<ZsetVal>()),
+                            _ => None,
+                        };
+                        if fixed_size.is_some_and(|n| n != (*s).val_len as usize) {
+                            problem = Some(format!("slot {i} holds a value of the wrong size for its kind"));
+                            break;
+                        }
                         if (*s).expire_at != 0 {
                             with_ttl += 1;
                         }

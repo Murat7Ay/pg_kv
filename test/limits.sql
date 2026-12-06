@@ -49,4 +49,62 @@ BEGIN
   PERFORM kv.verify();
 END $$;
 
+-- locks are never evicted: a shard full of live locks refuses new keys with
+-- 54000 instead of handing a lock to a second owner
+DO $$
+DECLARE
+  acquired int := 0;
+  refused boolean := false;
+  ev0 bigint;
+BEGIN
+  PERFORM kv.flush();
+  SELECT evictions INTO ev0 FROM kv.stats();
+  FOR i IN 1..2000 LOOP
+    BEGIN
+      ASSERT kv.lock('L' || i, 'tok' || i, interval '1 hour'), 'fresh lock not acquired';
+      acquired := i;
+    EXCEPTION WHEN program_limit_exceeded THEN
+      IF SQLERRM NOT LIKE '%full of locks%' THEN RAISE; END IF;
+      refused := true;
+      EXIT;
+    END;
+  END LOOP;
+  ASSERT refused, 'a shard full of locks must refuse new keys';
+  ASSERT acquired BETWEEN 256 AND 1024, format('%s locks before the first full shard', acquired);
+  ASSERT (SELECT evictions FROM kv.stats()) = ev0, 'no lock was evicted';
+  FOR i IN 1..acquired LOOP
+    ASSERT kv.get('L' || i) = 'tok' || i, 'lock L' || i || ' was lost';
+  END LOOP;
+  BEGIN
+    PERFORM kv.set('L' || acquired + 1, 'v');
+    RAISE EXCEPTION 'kv.set into a shard full of locks accepted';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL;
+  END;
+  ASSERT kv.verify() = acquired, 'invariants with full shards of locks';
+  FOR i IN 1..acquired LOOP
+    ASSERT kv.unlock('L' || i, 'tok' || i), 'unlock L' || i;
+  END LOOP;
+  ASSERT kv.lock('L' || acquired + 1, 'tok', interval '1 hour'), 'room again after unlocking';
+  ASSERT kv.unlock('L' || acquired + 1, 'tok');
+  ASSERT kv.verify() = 0, 'invariants after releasing every lock';
+END $$;
+
+-- expired locks are reclaimed to make room
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  FOR i IN 1..2000 LOOP
+    BEGIN
+      PERFORM kv.lock('E' || i, 't', interval '100 milliseconds');
+    EXCEPTION WHEN program_limit_exceeded THEN EXIT; -- a shard is full of live locks
+    END;
+  END LOOP;
+END $$;
+SELECT pg_sleep(0.3);
+DO $$
+BEGIN
+  FOR i IN 1..1500 LOOP PERFORM kv.set('after-expiry:' || i, 'v'); END LOOP;
+  PERFORM kv.verify();
+END $$;
+
 SELECT 'limits OK' AS result;

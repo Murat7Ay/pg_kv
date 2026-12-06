@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `kv.set_nx(key, value, ttl)` and `kv.set_xx(key, value, ttl)`: Redis `SET NX` / `SET XX`. They return whether the value was stored. `kv.set` is unchanged.
+- `kv.lock(key, token, ttl)`, `kv.unlock(key, token)`, `kv.extend(key, token, ttl)`: single-server locks with an owner token and a mandatory TTL. Unlock and extend act only for the matching token.
+- Lock entries are pinned: eviction never removes them. A shard full of live locks refuses new keys with `54000`.
+- `kv.verify()` also checks slot states, flags, kinds, value lengths and that pinned entries are strings with a TTL.
+- README: operational warnings at the top; lock semantics and limitations (no fencing, lost on restart and failover).
+
+### Changed
+
+- A new key can now fail with `54000` when its shard is full of locks. Before this release nothing could make an insert fail.
+
 ## v0.1.0 (2026-10-19)
 
 First public release: an early version for feedback, not production ready yet.

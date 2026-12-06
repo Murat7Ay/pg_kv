@@ -17,6 +17,9 @@ struct BucketVal {
     last: i64,
 }
 
+/// Size of a bucket's value bytes, checked by kv.verify().
+pub const VAL_SIZE: usize = std::mem::size_of::<BucketVal>();
+
 pub struct RateLimit {
     pub allowed: bool,
     pub remaining: i32,
@@ -72,7 +75,7 @@ impl Kv {
                 (*s).last_access.store(now, Relaxed);
             }
             None => {
-                self.insert_new(shard, hash, key, crate::store::as_bytes(&state), KIND_BUCKET, expire_at, now);
+                self.insert_new(shard, hash, key, crate::store::as_bytes(&state), KIND_BUCKET, expire_at, now)?;
             }
         }
         Ok(RateLimit {

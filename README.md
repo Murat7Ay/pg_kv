@@ -4,6 +4,12 @@
 
 > Status: **v0.1.0, an early release.** Tested on PostgreSQL 15–18. Not production ready yet; feedback welcome.
 
+> [!WARNING]
+> - **KV OPERATIONS ARE NOT TRANSACTIONAL. ROLLBACK DOES NOT UNDO KV OPERATIONS.**
+> - **DATA IS NOT REPLICATED. ALL DATA IS LOST AFTER A POSTGRESQL RESTART OR FAILOVER. DESIGN LOCKS AND SESSIONS ACCORDINGLY.**
+> - **`shared_preload_libraries` IS REQUIRED. pg_kv DOES NOT WORK ON MANAGED SERVICES THAT DO NOT ALLOW THIS CONFIGURATION, INCLUDING TYPICAL RESTRICTED RDS DEPLOYMENTS. VERIFY PROVIDER-SPECIFIC SUPPORT.**
+> - **PGBOUNCER IS RECOMMENDED TO CONTROL CONNECTION OVERHEAD AND DATABASE CONNECTION PRESSURE.**
+
 ```bash
 docker run -d --name pg_kv -e POSTGRES_PASSWORD=postgres -p 5432:5432 ghcr.io/murat7ay/pg_kv:pg18
 psql -h localhost -U postgres -c "CREATE EXTENSION pg_kv" -c "SELECT kv.set('hello', 'world'), kv.get('hello')"
@@ -53,6 +59,30 @@ SELECT * FROM kv.stats();             -- entries, hits, misses, evictions, expir
 SELECT kv.flush();
 ```
 
+### Conditional set and locks
+
+```sql
+SELECT kv.set_nx('job:42', 'queued');                    -- Redis SET NX: true only if the key did not exist
+SELECT kv.set_xx('job:42', 'running', interval '1 h');   -- Redis SET XX: true only if the key exists
+
+SELECT kv.lock('lock:invoice:7', 'worker-a', interval '30 seconds');   -- true = acquired
+SELECT kv.extend('lock:invoice:7', 'worker-a', interval '30 seconds'); -- true only for the owner
+SELECT kv.unlock('lock:invoice:7', 'worker-a');                        -- true only for the owner
+```
+
+How they behave:
+- `set_nx` / `set_xx` treat a live key of **any kind** as existing and an expired key as missing; `set_xx` replaces a sorted set or token bucket by the string. Both return whether they stored the value. `kv.set` itself is unchanged.
+- A lock is a string key whose value is the owner's token, so `kv.get` shows the owner and `kv.ttl` the time left. `lock` succeeds only when no live key exists, and always needs a positive TTL.
+- `unlock` and `extend` act only when the stored value equals the token. A wrong token returns false and changes nothing; a key of another kind raises WRONGTYPE. An expired lock cannot be extended: take it again with `lock`.
+- Each call is one atomic step under the key's shard lock, with the expiry check inside the same step, so two sessions can never both acquire a lock, and an owner whose lock expired cannot release or extend the next owner's lock.
+- **Locks are never evicted.** Other keys are evicted around them. If one shard fills up entirely with live locks, new keys in that shard fail with `54000` until locks are released or expire.
+- `kv.set`, `kv.del` and `kv.expire` work on a lock key like on any other key, so they can break a lock, as in Redis. `kv.expire(key, NULL)` also makes it evictable again.
+
+What locks do **not** give you:
+- **No fencing tokens.** A lock holder that pauses (GC, network stall) past its TTL can still act on an external system after someone else acquired the lock. Make external writes idempotent or check a version there.
+- **No durability or failover.** A restart, crash or failover empties the cache, so every lock is free immediately afterwards. Standbys have their own, independent cache.
+- **Not a consensus protocol.** It is a single-server lock, like Redis `SET NX PX` on one node.
+
 ### Rate limiting (token bucket)
 
 ```sql
@@ -91,7 +121,7 @@ Ordering and ranges:
 
 A key holds a string, a token bucket or a sorted set:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
-- `kv.set` and `kv.del` work on any kind.
+- `kv.set`, `kv.set_xx` and `kv.del` work on any kind; locks are strings.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
 
 ### .NET / ASP.NET Core
@@ -188,8 +218,8 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 | SQLSTATE | Condition | When |
 |---|---|---|
 | `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, `kv.zadd` on a string |
-| `54000` | `program_limit_exceeded` | key, value or member larger than its limit; sorted-set member pool full |
-| `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score |
+| `54000` | `program_limit_exceeded` | key, value, token or member larger than its limit; sorted-set member pool full; a shard full of locks has no room for a new key |
+| `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |
 | `22003` | `numeric_value_out_of_range` | `kv.incr` overflow |
 | `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; sorted sets disabled |
@@ -217,15 +247,17 @@ It writes the logs and a report to `ci/results/<time>-<commit>/`. The CPU quotas
 
 The suite has five parts:
 
-- **Functional SQL tests** (`smoke.sql`, `rate_limit.sql`, `zset.sql`) for strings, TTL, eviction, the token bucket, sorted sets and access control. Every error case asserts its SQLSTATE, not only the message. Sorted sets are also run through 30k random `zadd`/`zincrby`/`zrem` operations, and every member's score and rank is compared against a plain SQL table used as ground truth.
+- **Functional SQL tests** (`smoke.sql`, `rate_limit.sql`, `zset.sql`, `locks.sql`) for strings, TTL, eviction, conditional sets, locks, the token bucket, sorted sets and access control. Every error case asserts its SQLSTATE, not only the message. Sorted sets are also run through 30k random `zadd`/`zincrby`/`zrem` operations, and every member's score and rank is compared against a plain SQL table used as ground truth.
 - **Concurrent stress:** 32 clients mix string and sorted-set operations, including whole-set deletes and expiry. Afterwards `kv.verify()` checks every invariant:
   - shard counters match the slots;
   - every key is reachable;
   - every sorted set is a well-formed treap whose members are all indexed;
   - the node pool adds up.
 - **Rate-limit exactness:** 16 clients hit one bucket and must get exactly its capacity.
+- **Lock exclusivity:** 32 clients compete for 4 locks; while holding one, each bumps a holder counter that must read exactly 1, and tries foreign-token unlock and extend, which must fail.
 - **Tiny-limits server** (1024 keys, 200 sorted-set members) covers:
   - pool exhaustion, without leaving an empty set behind;
+  - shards full of locks: no lock is evicted, new keys fail with `54000`;
   - reuse of freed nodes;
   - eviction freeing sorted-set members;
   - the same stress run under constant eviction.
