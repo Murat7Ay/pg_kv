@@ -18,7 +18,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | yes | yes | yes (dea4bc3) | yes | **no** (awaiting authorization) | no |
 | P element pool | `refactor/element-pool` | yes | yes | yes | yes (30e29c3) | yes | **no** (awaiting authorization) | no | | | | | | |
 | 2 Hash | `feat/hash-data-type` | yes | yes | yes | yes (4621f8e) | yes | **no** (awaiting authorization) | no |
-| 3 Set | — | no | | | | | | |
+| 3 Set | `feat/set-data-type` | yes | yes | yes | yes (f9d17fc) | yes | **no** (awaiting authorization) | no |
 | 4 bytea/jsonb | — | no (D4 approved) | | | | | | |
 | 5 observability | — | no | | | | | | |
 | V verify-global | — | no | | | | | | |
@@ -127,6 +127,23 @@ array. smoke.sql asserts the exact formula, the README formula (< 1 %) and the
 allocator overhead (≤ 128 B) on every run.
 Finding fixed during validation: `kv.verify()`'s duplicate-id check compared
 ids across pools; ids are unique per pool, so it is keyed by (kind, id).
+
+### PR 3 Set, commit f9d17fc — `./ci/local.sh 15 16 17 18`, 2026-12-07
+
+Evidence: [`evidence/20261207-000329-f9d17fc/`](evidence/20261207-000329-f9d17fc/).
+
+| Major | Server | SQL suite (incl. 20k random ops vs SQL ground truth) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | Build warnings |
+|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 19/19 | 12 / 0 | 90 824 / 0 | 1000 | 0 | 0 |
+| 16 | 16.16 | pass | 19/19 | 12 / 0 | 89 026 / 0 | 1000 | 0 | 0 |
+| 17 | 17.12 | pass | 19/19 | 15 / 0 | 161 859 / 0 | 1000 | 0 | 0 |
+| 18 | 18.7 | pass | 19/19 ¹ | 15 / 0 | 154 266 / 0 | 1000 | 0 | 0 |
+
+¹ Docker layer cache hit; the identical-`src/` run is `pgrx-test-pg18-source-run.log` (19/19).
+
+All pgbench runs: 0 failed transactions. Default memory (D7 final check):
+`shmem_bytes` = `pg_shmem_allocations.size` = 99 227 100 bytes,
+`allocated_size` 99 227 136 (36 B alignment), plus `shards + 3` LWLocks.
 
 ## Technical debt
 
