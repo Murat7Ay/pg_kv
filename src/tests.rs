@@ -12,7 +12,7 @@
 // key prefix, cleans up, and must not call `kv.flush()`. The tests run one at a
 // time (RUST_TEST_THREADS=1 in the Dockerfile): they share one cache, and the
 // capacity test below fills a shard. The test server has 1024 keys in 4 shards (256 per shard, lock
-// quota 128) and its sweeper never runs (see `pg_test` in lib.rs).
+// quota 128), a 512-node sorted-set pool, and its sweeper never runs (see `pg_test` in lib.rs).
 
 use pgrx::prelude::*;
 
@@ -263,4 +263,88 @@ fn full_shards_reclaim_expired_entries_before_evicting() {
     yes("SELECT bool_and(kv.get('t12:n' || i) = 'v') FROM generate_series(1, 300) i");
     Spi::run("SELECT count(kv.del('t12:n' || i)) FROM generate_series(1, 300) i").unwrap();
     verify();
+}
+
+// ---------------------------------------------------------- element pools
+
+fn zset_used() -> i64 {
+    one::<i64>("SELECT zset_members FROM kv.stats()").unwrap_or(-1)
+}
+
+/// Every way a sorted set goes away (zrem of the last member, del, set over
+/// it, expiry, eviction) returns its nodes to the pool, and kv.verify()'s
+/// global accounting agrees at each step.
+#[pg_test]
+fn element_pool_reclaims_nodes_on_every_removal_path() {
+    let base = zset_used();
+    Spi::run("SELECT kv.zadd('tp:a', 'm' || i, i) FROM generate_series(1, 50) i").unwrap();
+    assert_eq!(zset_used(), base + 50);
+    verify();
+    // zrem down to empty deletes the key.
+    Spi::run("SELECT kv.zrem('tp:a', 'm' || i) FROM generate_series(1, 50) i").unwrap();
+    assert_eq!(zset_used(), base);
+    assert_eq!(one::<i64>("SELECT kv.zcard('tp:a')"), Some(0));
+    // del
+    Spi::run("SELECT kv.zadd('tp:b', 'm' || i, i) FROM generate_series(1, 30) i").unwrap();
+    yes("SELECT kv.del('tp:b')");
+    assert_eq!(zset_used(), base);
+    // set over a sorted set
+    Spi::run("SELECT kv.zadd('tp:c', 'm' || i, i) FROM generate_series(1, 30) i").unwrap();
+    Spi::run("SELECT kv.set('tp:c', 'plain')").unwrap();
+    assert_eq!(zset_used(), base);
+    yes("SELECT kv.del('tp:c')");
+    // expiry, reclaimed when the key is next written
+    Spi::run("SELECT kv.zadd('tp:d', 'm' || i, i) FROM generate_series(1, 30) i").unwrap();
+    yes("SELECT kv.expire('tp:d', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    assert_eq!(one::<i64>("SELECT kv.zcard('tp:d')"), Some(0));
+    yes("SELECT kv.zadd('tp:d', 'x', 1)");
+    assert_eq!(zset_used(), base + 1);
+    yes("SELECT kv.zrem('tp:d', 'x')");
+    assert_eq!(zset_used(), base);
+    verify();
+}
+
+/// A full pool refuses new members with 54000 and leaves existing data and
+/// the accounting intact; freeing a member makes room again.
+#[pg_test]
+fn element_pool_full_is_a_clean_error() {
+    let base = zset_used();
+    let free = 512 - base;
+    Spi::run(&format!("SELECT kv.zadd('tq:' || (i % 7), 'm' || i, i) FROM generate_series(1, {free}) i")).unwrap();
+    assert_eq!(zset_used(), 512);
+    raises("kv.zadd('tq:0', 'one-more', 1)", "program_limit_exceeded");
+    raises("kv.zadd('tq:new', 'one-more', 1)", "program_limit_exceeded");
+    // The refused zadd on a new key did not leave an empty sorted set behind.
+    assert_eq!(one::<i64>("SELECT kv.zcard('tq:new')"), Some(0));
+    no("SELECT kv.del('tq:new')");
+    // Updating an existing member needs no node.
+    assert_eq!(one::<f64>("SELECT kv.zincrby('tq:1', 'm1', 1)"), Some(2.0));
+    verify();
+    yes("SELECT kv.zrem('tq:1', 'm1')");
+    yes("SELECT kv.zadd('tq:new', 'one-more', 1)");
+    assert_eq!(zset_used(), 512);
+    for k in ["tq:0", "tq:1", "tq:2", "tq:3", "tq:4", "tq:5", "tq:6", "tq:new"] {
+        Spi::run(&format!("SELECT kv.del('{k}')")).unwrap();
+    }
+    assert_eq!(zset_used(), base);
+    verify();
+}
+
+/// Evicting a sorted-set key frees its nodes (shard lock, then pool lock).
+#[pg_test]
+fn element_pool_nodes_are_freed_when_a_sorted_set_is_evicted() {
+    let base = zset_used();
+    Spi::run("SELECT kv.zadd('te:z' || i, 'm', 1) FROM generate_series(1, 100) i").unwrap();
+    assert_eq!(zset_used(), base + 100);
+    // 4000 string keys into a 1024-key cache evict everything older, the
+    // sorted sets included.
+    Spi::run("SELECT kv.set('te:s' || i, 'v') FROM generate_series(1, 4000) i").unwrap();
+    let left = one::<i64>("SELECT count(*) FROM generate_series(1, 100) i WHERE kv.zcard('te:z' || i) > 0").unwrap_or(-1);
+    assert_eq!(zset_used(), base + left);
+    assert!(left < 100, "no sorted set was evicted");
+    verify();
+    Spi::run("SELECT kv.del('te:z' || i) FROM generate_series(1, 100) i").unwrap();
+    Spi::run("SELECT kv.del('te:s' || i) FROM generate_series(1, 4000) i").unwrap();
+    assert_eq!(zset_used(), base);
 }

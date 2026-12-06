@@ -258,7 +258,7 @@ Then, in either case:
 
 - **Owner-only functions:**
   - `kv.flush()` empties the whole cluster's cache.
-  - `kv.verify()` scans all of it.
+  - `kv.verify()` scans all of it. With up to 150 shards it holds every shard lock (shared) for the whole check, so writers wait for it.
   - `kv.force_unlock()` breaks any lock.
 
   They are revoked from `PUBLIC` and callable by the extension owner only. Use `GRANT EXECUTE ON FUNCTION kv.flush() TO ...` to allow others.
@@ -301,11 +301,12 @@ It writes the logs and a report to `ci/results/<time>-<commit>/`. The CPU quotas
 The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`), which `cargo pgrx test` runs in the Dockerfile's `pgrx-test` target (`./ci/pgrx-test.sh [majors]`). They pin down single-session semantics function by function: return values, SQLSTATEs, `kv.verify()` after mutations. They also cover on-demand reclamation of expired locks deterministically, on a server whose sweeper never runs. Concurrency, eviction under load and server configurations stay in the SQL and pgbench parts:
 
 - **Functional SQL tests** (`smoke.sql`, `rate_limit.sql`, `zset.sql`, `locks.sql`) for strings, TTL, eviction, conditional sets, locks, the token bucket, sorted sets and access control. Every error case asserts its SQLSTATE, not only the message. Sorted sets are also run through 30k random `zadd`/`zincrby`/`zrem` operations, and every member's score and rank is compared against a plain SQL table used as ground truth.
-- **Concurrent stress:** 32 clients mix string and sorted-set operations, including whole-set deletes and expiry. Afterwards `kv.verify()` checks every invariant:
+- **Concurrent stress:** 32 clients mix string, lock and sorted-set operations, including whole-set deletes and expiry, while `kv.verify()` runs every half second. `kv.verify()` checks every invariant:
   - shard counters match the slots;
   - every key is reachable;
   - every sorted set is a well-formed treap whose members are all indexed;
-  - the node pool adds up.
+  - each element pool's free list, index and usage count agree;
+  - the containers' element counts add up to each pool's usage, and no two containers share an id, so no element is orphaned or shared (with up to 150 shards; above that, a backend cannot hold every shard lock at once, and `kv.verify()` says in a NOTICE that it skipped this cross-check).
 - **Rate-limit exactness:** 16 clients hit one bucket and must get exactly its capacity.
 - **Lock exclusivity:** 32 clients compete for 4 locks; while holding one, each bumps a holder counter that must read exactly 1, and tries foreign-token unlock and extend, which must fail.
 - **Tiny-limits server** (1024 keys, 200 sorted-set members) covers:

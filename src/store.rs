@@ -13,7 +13,8 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
-use crate::zset::{Node, ZHeader};
+use crate::pool::{Pool, PoolGeom};
+use crate::zset::ZNode;
 
 pub const MAGIC: u64 = 0x7067_6b76_0000_0004;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
@@ -96,14 +97,9 @@ pub struct Geometry {
     pub slot_size: usize,
     pub shards_off: usize,
     pub slots_off: usize,
-    /// Sorted-set node pool size; 0 disables sorted sets.
-    pub z_nodes: u32,
-    pub member_max: usize,
-    pub node_size: usize,
-    pub z_index_slots: u32,
-    pub z_hdr_off: usize,
-    pub z_nodes_off: usize,
-    pub z_index_off: usize,
+    /// Sorted-set element pool (`pg_kv.max_zset_members` nodes; 0 disables
+    /// sorted sets).
+    pub zpool: PoolGeom,
     pub total: usize,
 }
 
@@ -133,14 +129,10 @@ impl Geometry {
         let shards_off = align_up(size_of::<Header>(), 64);
         let slots_off = align_up(shards_off + nshards as usize * size_of::<Shard>(), 64);
 
-        let z_nodes = zset_members.max(0) as u32;
-        let member_max = member_max as usize;
-        let node_size = align_up(size_of::<Node>() + member_max, 8);
-        let z_index_slots = if z_nodes == 0 { 0 } else { (z_nodes as u64 * 4).div_ceil(3) as u32 + 1 };
-        let z_hdr_off = align_up(slots_off + nshards as usize * slots_per_shard as usize * slot_size, 64);
-        let z_nodes_off = align_up(z_hdr_off + size_of::<ZHeader>(), 64);
-        let z_index_off = align_up(z_nodes_off + z_nodes as usize * node_size, 64);
-        let total = z_index_off + z_index_slots as usize * size_of::<u32>();
+        let slots_end = slots_off + nshards as usize * slots_per_shard as usize * slot_size;
+        let zpool =
+            PoolGeom::new(slots_end, zset_members.max(0) as u32, size_of::<ZNode>(), member_max as usize, 0);
+        let total = zpool.end;
         Geometry {
             nshards,
             slots_per_shard,
@@ -151,20 +143,19 @@ impl Geometry {
             slot_size,
             shards_off,
             slots_off,
-            z_nodes,
-            member_max,
-            node_size,
-            z_index_slots,
-            z_hdr_off,
-            z_nodes_off,
-            z_index_off,
+            zpool,
             total,
         }
     }
 
-    /// LWLocks in the tranche: one per shard plus one for the sorted-set region.
+    /// LWLocks in the tranche: one per shard, then one per element pool.
     pub fn nlocks(&self) -> u32 {
         self.nshards + 1
+    }
+
+    /// Tranche index of the sorted-set pool's lock.
+    pub fn zpool_lock(&self) -> u32 {
+        self.nshards
     }
 }
 
@@ -298,9 +289,8 @@ pub struct Kv {
     pub hdr: *mut Header,
     pub(crate) shards: *mut Shard,
     pub(crate) slots: *mut u8,
-    pub(crate) zhdr: *mut ZHeader,
-    pub(crate) znodes: *mut u8,
-    pub(crate) zindex: *mut u32,
+    /// Sorted-set element pool.
+    pub zpool: Pool,
     pub(crate) locks: *mut pg_sys::LWLockPadded,
 }
 
@@ -313,9 +303,7 @@ impl Kv {
             hdr: base.cast(),
             shards: base.add(g.shards_off).cast(),
             slots: base.add(g.slots_off),
-            zhdr: base.add(g.z_hdr_off).cast(),
-            znodes: base.add(g.z_nodes_off),
-            zindex: base.add(g.z_index_off).cast(),
+            zpool: Pool::attach(g.zpool, base, g.zpool_lock()),
             locks,
         };
         if fresh {
@@ -332,7 +320,7 @@ impl Kv {
                 u64::from_le_bytes(seed[..8].try_into().unwrap_or_default()),
                 u64::from_le_bytes(seed[8..].try_into().unwrap_or_default()),
             ];
-            kv.zset_init();
+            kv.zpool.init();
         }
         kv.seed = (*kv.hdr).hash_seed;
         kv
@@ -370,7 +358,7 @@ impl Kv {
     }
 
     pub fn zset_lock(&self, exclusive: bool) -> LockGuard {
-        self.lock_n(self.g.nshards, exclusive)
+        self.lock_n(self.zpool.lock, exclusive)
     }
 
     pub fn check_sizes(&self, key: &[u8], val: Option<&[u8]>) {

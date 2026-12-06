@@ -12,6 +12,7 @@
   - The owner-only `kv.force_unlock(key)` is the break-glass.
 - `pg_kv.lock_shard_percent` (default 50): each shard keeps at most this share of its capacity for locks. `kv.lock` fails with `54000` beyond it, so ordinary writes never fail because of locks. Expired locks are reclaimed on demand before a refusal.
 - `kv.stats()` gains `locks`, `locks_fullest_shard`, `lock_capacity_per_shard` and `lock_rejections`. They are appended after the existing columns.
+- `kv.verify()` cross-checks element pools against their containers: element counts add up to pool usage, container ids are unique, no container is empty, and every pool's index holds exactly its nodes in use. With up to 150 shards it holds every shard lock (shared) while it runs.
 - `kv.verify()` also checks slot states, kinds, value sizes of fixed-size kinds, lock invariants (TTL and token present), per-shard lock counts and capacity limits.
 - `#[pg_test]` tests (`src/tests.rs`), run by `cargo pgrx test` in the new Dockerfile target `pgrx-test`, in CI and in `ci/local.sh`.
 - Reading text back validates it as UTF-8 and raises `22021` instead of assuming it. SQL cannot reach this today (pgrx refuses non-UTF-8 arguments on write, tested from a `SQL_ASCII` database); it guards against a future write path that skips that check.
@@ -24,6 +25,7 @@
 - Inserting into a full shard no longer scans the whole shard for expired entries under its exclusive lock. Before, that scan ran on every insert while any entry of the shard had a TTL. The 16-entry eviction sample now reclaims an expired entry when it finds one, as Redis does, so an insert costs O(samples). `kv.lock` at its quota still purges its shard, but only once a lock may have expired.
 - Keys and sorted-set members are hashed with SipHash-1-3 keyed by a random per-start seed, instead of unkeyed FNV-1a, against hash flooding.
 - README: the memory formula includes the hash table's 4/3 headroom.
+- Sorted sets keep their members in a generic element pool (`src/pool.rs`) that hashes and sets will share. Node size and memory use are unchanged. Freeing a node that is already free is refused instead of corrupting the free list.
 
 ## v0.1.0 (2026-10-19)
 

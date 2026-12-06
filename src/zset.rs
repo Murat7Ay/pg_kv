@@ -2,44 +2,29 @@
 //!
 //! A sorted-set key lives in the main hash table like any other key; its slot
 //! value is a small header (`ZsetVal`) pointing at a treap whose nodes come from
-//! one shared node pool. The treap keeps subtree sizes, so insert, delete, rank
-//! and select-by-rank are all O(log n). Members are found through a separate
-//! open-addressing index over (sorted set id, member).
+//! the sorted-set element pool (`pool.rs`). The treap keeps subtree sizes, so
+//! insert, delete, rank and select-by-rank are all O(log n). Members are found
+//! through the pool's (sorted set id, member) index.
 //!
 //! Members are ordered by (score, member bytes), the same tie-break as Redis.
-//! Everything that touches nodes or the index needs the sorted-set LWLock.
+//! Everything that touches nodes or the index needs the sorted-set pool lock.
 
+use crate::pool::Pool;
 use crate::store::{raise, KvError, Kv, Slot};
 use pgrx::PgSqlErrorCode;
 use std::cmp::Ordering;
-use std::mem::size_of;
-use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-pub const NIL: u32 = u32::MAX;
+pub use crate::pool::NIL;
 
+/// The sorted-set fields of a pool node (after `NodeHead`; the member is the
+/// node's key).
 #[repr(C)]
-pub struct ZHeader {
-    free_head: u32,
-    used: u32,
-    /// xorshift64 state for treap priorities.
-    rng: u64,
-    /// Source of sorted-set ids; atomic so ids can be taken without the lock.
-    next_zid: AtomicU64,
-}
-
-/// Pool node; the member bytes follow it. Free nodes are chained through `left`.
-#[repr(C)]
-pub struct Node {
-    zid: u64,
-    hash: u64,
+pub struct ZNode {
     score: f64,
     left: u32,
     right: u32,
     size: u32,
     prio: u32,
-    member_len: u32,
-    in_use: u32,
 }
 
 /// What a sorted-set key stores in its slot's value bytes.
@@ -57,31 +42,21 @@ impl ZsetVal {
     }
 }
 
-
 impl Kv {
     fn member_hash(&self, zid: u64, member: &[u8]) -> u64 {
         self.hash_parts(&[&zid.to_le_bytes(), member])
     }
 
-    pub(crate) unsafe fn zset_init(&self) {
-        let zh = self.zhdr;
-        (*zh).rng = 0x9e37_79b9_7f4a_7c15;
-        (*zh).used = 0;
-        (*zh).free_head = if self.g.z_nodes == 0 { NIL } else { 0 };
-        for i in 0..self.g.z_nodes {
-            let nd = self.node(i);
-            (*nd).in_use = 0;
-            (*nd).left = if i + 1 == self.g.z_nodes { NIL } else { i + 1 };
-        }
-        ptr::write_bytes(self.zindex.cast::<u8>(), 0xff, self.g.z_index_slots as usize * size_of::<u32>());
+    fn zp(&self) -> &Pool {
+        &self.zpool
     }
 
     pub fn zset_enabled(&self) -> bool {
-        self.g.z_nodes > 0
+        self.zpool.enabled()
     }
 
     pub fn new_zid(&self) -> u64 {
-        unsafe { (*self.zhdr).next_zid.fetch_add(1, Relaxed) + 1 }
+        self.zpool.new_owner()
     }
 
     pub fn check_member(&self, member: &[u8]) {
@@ -92,13 +67,13 @@ impl Kv {
                 Some("Set pg_kv.max_zset_members above 0 and restart PostgreSQL."),
             );
         }
-        if member.len() > self.g.member_max {
+        if member.len() > self.zpool.g.key_max {
             raise(
                 PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 format!(
                     "pg_kv: member is {} bytes, the limit is {} (pg_kv.max_member_bytes)",
                     member.len(),
-                    self.g.member_max
+                    self.zpool.g.key_max
                 ),
                 None,
             );
@@ -107,16 +82,15 @@ impl Kv {
 
     /// Nodes in use. Needs the sorted-set lock.
     pub unsafe fn zset_used(&self) -> u32 {
-        (*self.zhdr).used
+        self.zp().used()
     }
 
-    unsafe fn node(&self, n: u32) -> *mut Node {
-        self.znodes.add(n as usize * self.g.node_size).cast()
+    unsafe fn node(&self, n: u32) -> *mut ZNode {
+        self.zp().extra::<ZNode>(n)
     }
 
     unsafe fn member_of<'a>(&self, n: u32) -> &'a [u8] {
-        let nd = self.node(n);
-        std::slice::from_raw_parts((nd as *const u8).add(size_of::<Node>()), (*nd).member_len as usize)
+        self.zp().key_of(n)
     }
 
     /// The member as text. Members come from text arguments, but the keyspace is
@@ -129,103 +103,12 @@ impl Kv {
         (*self.node(n)).score
     }
 
-    // ---- node pool ----
-
     unsafe fn znode_alloc(&self, zid: u64, hash: u64, member: &[u8], score: f64) -> Option<u32> {
-        let zh = self.zhdr;
-        let n = (*zh).free_head;
-        if n == NIL {
-            return None;
-        }
-        let nd = self.node(n);
-        (*zh).free_head = (*nd).left;
-        (*zh).used += 1;
-        let mut x = (*zh).rng;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        (*zh).rng = x;
-        ptr::write(
-            nd,
-            Node {
-                zid,
-                hash,
-                score,
-                left: NIL,
-                right: NIL,
-                size: 1,
-                prio: (x >> 32) as u32,
-                member_len: member.len() as u32,
-                in_use: 1,
-            },
-        );
-        ptr::copy_nonoverlapping(member.as_ptr(), (nd as *mut u8).add(size_of::<Node>()), member.len());
+        let p = self.zp();
+        let n = p.alloc(zid, hash, member, &[])?;
+        let prio = (p.rand() >> 32) as u32;
+        std::ptr::write(self.node(n), ZNode { score, left: NIL, right: NIL, size: 1, prio });
         Some(n)
-    }
-
-    unsafe fn znode_free(&self, n: u32) {
-        let nd = self.node(n);
-        (*nd).in_use = 0;
-        (*nd).left = (*self.zhdr).free_head;
-        (*self.zhdr).free_head = n;
-        (*self.zhdr).used -= 1;
-    }
-
-    // ---- member index: (zid, member) -> node, linear probing, backward-shift delete ----
-
-    fn zidx_home(&self, hash: u64) -> u32 {
-        (hash % self.g.z_index_slots as u64) as u32
-    }
-
-    fn zidx_next(&self, p: u32) -> u32 {
-        if p + 1 == self.g.z_index_slots {
-            0
-        } else {
-            p + 1
-        }
-    }
-
-    /// Returns (index position, node).
-    unsafe fn zidx_find(&self, zid: u64, hash: u64, member: &[u8]) -> Option<(u32, u32)> {
-        let mut p = self.zidx_home(hash);
-        loop {
-            let n = *self.zindex.add(p as usize);
-            if n == NIL {
-                return None;
-            }
-            let nd = self.node(n);
-            if (*nd).hash == hash && (*nd).zid == zid && self.member_of(n) == member {
-                return Some((p, n));
-            }
-            p = self.zidx_next(p);
-        }
-    }
-
-    unsafe fn zidx_insert(&self, hash: u64, n: u32) {
-        let mut p = self.zidx_home(hash);
-        while *self.zindex.add(p as usize) != NIL {
-            p = self.zidx_next(p);
-        }
-        *self.zindex.add(p as usize) = n;
-    }
-
-    unsafe fn zidx_remove_at(&self, pos: u32) {
-        let m = self.g.z_index_slots;
-        let mut hole = pos;
-        let mut j = pos;
-        loop {
-            j = self.zidx_next(j);
-            let n = *self.zindex.add(j as usize);
-            if n == NIL {
-                break;
-            }
-            let home = self.zidx_home((*self.node(n)).hash);
-            if (j + m - home) % m >= (j + m - hole) % m {
-                *self.zindex.add(hole as usize) = n;
-                hole = j;
-            }
-        }
-        *self.zindex.add(hole as usize) = NIL;
     }
 
     // ---- treap with subtree sizes ----
@@ -348,7 +231,7 @@ impl Kv {
     // ---- sorted-set operations (sorted-set lock held) ----
 
     pub unsafe fn zset_find(&self, zv: &ZsetVal, member: &[u8]) -> Option<u32> {
-        self.zidx_find(zv.zid, self.member_hash(zv.zid, member), member).map(|(_, n)| n)
+        self.zp().find(zv.zid, self.member_hash(zv.zid, member), member).map(|(_, n)| n)
     }
 
     /// Adds `member` with score `f(None)`, or changes its score to `f(Some(old))`.
@@ -360,7 +243,7 @@ impl Kv {
         f: impl FnOnce(Option<f64>) -> f64,
     ) -> Result<(bool, f64), KvError> {
         let hash = self.member_hash(zv.zid, member);
-        match self.zidx_find(zv.zid, hash, member) {
+        match self.zp().find(zv.zid, hash, member) {
             Some((_, n)) => {
                 let old = (*self.node(n)).score;
                 let new = f(Some(old));
@@ -385,7 +268,7 @@ impl Kv {
                     return Err(KvError::NotANumber);
                 }
                 let n = self.znode_alloc(zv.zid, hash, member, new).ok_or(KvError::PoolFull)?;
-                self.zidx_insert(hash, n);
+                self.zp().index_insert(n);
                 zv.root = self.ztree_insert(zv.root, n);
                 zv.count += 1;
                 Ok((true, new))
@@ -396,14 +279,14 @@ impl Kv {
     /// Removes `member`; returns false if it was not there. Needs the exclusive lock.
     pub unsafe fn zset_remove(&self, zv: &mut ZsetVal, member: &[u8]) -> bool {
         let hash = self.member_hash(zv.zid, member);
-        let Some((pos, n)) = self.zidx_find(zv.zid, hash, member) else {
+        let Some((pos, n)) = self.zp().find(zv.zid, hash, member) else {
             return false;
         };
         let (root, _) = self.ztree_remove(zv.root, (*self.node(n)).score, member);
         zv.root = root;
         zv.count -= 1;
-        self.zidx_remove_at(pos);
-        self.znode_free(n);
+        self.zp().index_remove_at(pos);
+        self.zp().free(n);
         true
     }
 
@@ -423,10 +306,7 @@ impl Kv {
             if (*nd).right != NIL {
                 stack.push((*nd).right);
             }
-            if let Some((pos, _)) = self.zidx_find((*nd).zid, (*nd).hash, self.member_of(n)) {
-                self.zidx_remove_at(pos);
-            }
-            self.znode_free(n);
+            self.zp().remove(n);
         }
         self.write_val_as(s, ZsetVal::new(zv.zid));
     }
@@ -444,13 +324,14 @@ impl Kv {
                 stack.push(t);
                 t = (*self.node(t)).left;
             }
-            let n = stack.pop().unwrap();
+            let Some(n) = stack.pop() else { break };
             let nd = self.node(n);
+            let head = self.zp().head(n);
             visited += 1;
             if visited > zv.count {
                 return Err(format!("tree has more nodes than its count {}", zv.count));
             }
-            if (*nd).in_use != 1 || (*nd).zid != zv.zid {
+            if !self.zp().in_use(n) || (*head).owner != zv.zid {
                 return Err(format!("node {n} does not belong to this sorted set"));
             }
             if (*nd).size != 1 + self.zsize((*nd).left) + self.zsize((*nd).right) {
@@ -464,8 +345,8 @@ impl Kv {
             if prev != NIL && self.zcmp(prev, (*nd).score, self.member_of(n)) != Ordering::Less {
                 return Err(format!("node {n} is out of order"));
             }
-            if (*nd).hash != self.member_hash(zv.zid, self.member_of(n))
-                || self.zidx_find(zv.zid, (*nd).hash, self.member_of(n)).map(|(_, m)| m) != Some(n)
+            if (*head).hash != self.member_hash(zv.zid, self.member_of(n))
+                || self.zp().find(zv.zid, (*head).hash, self.member_of(n)).map(|(_, m)| m) != Some(n)
             {
                 return Err(format!("node {n} is not reachable through the member index"));
             }
@@ -476,23 +357,5 @@ impl Kv {
             return Err(format!("count {} but {} nodes in the tree", zv.count, visited));
         }
         Ok(())
-    }
-
-    /// Checks that free and used nodes add up to the pool size; returns used.
-    pub unsafe fn zset_pool_check(&self) -> Result<u32, String> {
-        let mut free = 0u32;
-        let mut n = (*self.zhdr).free_head;
-        while n != NIL {
-            free += 1;
-            if free > self.g.z_nodes || (*self.node(n)).in_use != 0 {
-                return Err("free list is corrupt".into());
-            }
-            n = (*self.node(n)).left;
-        }
-        let used = (*self.zhdr).used;
-        if free + used != self.g.z_nodes {
-            return Err(format!("{free} free + {used} used != {} nodes", self.g.z_nodes));
-        }
-        Ok(used)
     }
 }

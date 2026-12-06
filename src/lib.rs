@@ -10,6 +10,7 @@
 
 mod bucket;
 mod lock;
+mod pool;
 mod store;
 mod zset;
 
@@ -236,6 +237,104 @@ fn check_token(kv: &Kv, key: &[u8], token: &str) {
         raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: lock token must not be empty", None);
     }
     kv.check_sizes(key, Some(token.as_bytes()));
+}
+
+/// `kv.verify()` holds every shard lock at once to cross-check pool totals;
+/// PostgreSQL lets a backend hold at most 200 LWLocks (MAX_SIMUL_LWLOCKS).
+const VERIFY_GLOBAL_MAX_SHARDS: u32 = 150;
+
+/// What `kv.verify()` adds up across shards.
+#[derive(Default)]
+struct Accounting {
+    live: i64,
+    zset_elements: u64,
+    owners: std::collections::HashSet<u64>,
+    duplicate_owner: bool,
+}
+
+impl Accounting {
+    fn owner(&mut self, id: u64) {
+        if !self.owners.insert(id) {
+            self.duplicate_owner = true;
+        }
+    }
+}
+
+/// Checks one shard (its lock held, at least shared) and every container in
+/// it; adds to `acc`. Returns the first problem found.
+unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<String> {
+    let (mut live, mut with_ttl, mut locks) = (0u32, 0u32, 0u32);
+    let mut lock_min = i64::MAX;
+    for i in 0..kv.g.slots_per_shard {
+        let s = kv.slot(shard, i);
+        if (*s).state == EMPTY {
+            continue;
+        }
+        if (*s).state != LIVE {
+            return Some(format!("slot {i} has an unknown state {}", (*s).state));
+        }
+        live += 1;
+        if (*s).kind > KIND_MAX {
+            return Some(format!("slot {i} has an unknown kind {}", (*s).kind));
+        }
+        if (*s).kind == KIND_LOCK {
+            locks += 1;
+            lock_min = lock_min.min((*s).expire_at);
+            if (*s).expire_at == 0 || (*s).val_len == 0 {
+                return Some(format!("slot {i} holds a lock without a TTL or token"));
+            }
+        }
+        if (*s).key_len as usize > kv.g.key_max || (*s).val_len as usize > kv.g.val_max {
+            return Some(format!("slot {i} has a key or value length beyond the slot size"));
+        }
+        let fixed_size = match (*s).kind {
+            KIND_BUCKET => Some(bucket::VAL_SIZE),
+            KIND_ZSET => Some(std::mem::size_of::<ZsetVal>()),
+            _ => None,
+        };
+        if fixed_size.is_some_and(|n| n != (*s).val_len as usize) {
+            return Some(format!("slot {i} holds a value of the wrong size for its kind"));
+        }
+        if (*s).expire_at != 0 {
+            with_ttl += 1;
+        }
+        if kv.shard_of((*s).hash) != shard || kv.hash_key(kv.key_of(s)) != (*s).hash {
+            return Some(format!("slot {i} holds a key hashed to another shard"));
+        }
+        if kv.find(shard, (*s).hash, kv.key_of(s)) != Some(i) {
+            return Some(format!("slot {i} is not reachable from its home slot"));
+        }
+        if (*s).kind == KIND_ZSET {
+            let zv: ZsetVal = kv.read_val_as(s);
+            let _z = kv.zset_lock(false);
+            if let Err(e) = kv.zset_check(&zv) {
+                return Some(format!("sorted set in slot {i}: {e}"));
+            }
+            if zv.count == 0 {
+                return Some(format!("sorted set in slot {i} is empty"));
+            }
+            acc.zset_elements += zv.count as u64;
+            acc.owner(zv.zid);
+        }
+    }
+    let sh = kv.shard(shard);
+    acc.live += live as i64;
+    if (*sh).count != live || (*sh).ttl_count != with_ttl || (*sh).locks != locks {
+        return Some(format!(
+            "count {}/{}, ttl_count {}/{} and locks {}/{} (stored/actual)",
+            (*sh).count, live, (*sh).ttl_count, with_ttl, (*sh).locks, locks
+        ));
+    }
+    if (*sh).lock_min_expire > lock_min {
+        return Some(format!(
+            "lock_min_expire {} is later than the earliest lock expiry {lock_min}",
+            (*sh).lock_min_expire
+        ));
+    }
+    if locks > kv.g.lock_cap_per_shard || live > kv.g.cap_per_shard {
+        return Some(format!("{live} entries / {locks} locks exceed the shard's capacity"));
+    }
+    None
 }
 
 #[pg_schema]
@@ -729,114 +828,59 @@ $$;
         removed
     }
 
-    /// Checks the internal invariants of every shard and sorted set and returns
-    /// the number of live entries: counters match the slots, every live entry
-    /// sits in its own shard and is reachable from its home slot, and every
-    /// sorted set is a well-formed treap whose members are all indexed.
-    /// Raises on corruption.
+    /// Checks the internal invariants and returns the number of live entries:
+    /// counters match the slots, every live entry sits in its own shard and is
+    /// reachable from its home slot, every container (sorted set) is well formed
+    /// and its elements are all indexed, and every element pool's free list,
+    /// index and usage count agree. With at most `VERIFY_GLOBAL_MAX_SHARDS`
+    /// shards it also holds every shard lock at once and checks that the
+    /// containers' element counts add up to each pool's usage and that no two
+    /// containers share an id, i.e. no element is orphaned or shared.
+    /// Raises `XX001` on corruption.
     #[pg_extern]
     fn verify() -> i64 {
         let kv = super::kv();
-        let mut total = 0i64;
-        for shard in 0..kv.g.nshards {
-            let problem: Option<String> = {
-                let _g = kv.lock(shard, false);
-                unsafe {
-                    let (mut live, mut with_ttl, mut locks) = (0u32, 0u32, 0u32);
-                    let mut lock_min = i64::MAX;
-                    let mut problem = None;
-                    for i in 0..kv.g.slots_per_shard {
-                        let s = kv.slot(shard, i);
-                        if (*s).state == EMPTY {
-                            continue;
-                        }
-                        if (*s).state != LIVE {
-                            problem = Some(format!("slot {i} has an unknown state {}", (*s).state));
-                            break;
-                        }
-                        live += 1;
-                        if (*s).kind > KIND_MAX {
-                            problem = Some(format!("slot {i} has an unknown kind {}", (*s).kind));
-                            break;
-                        }
-                        if (*s).kind == KIND_LOCK {
-                            locks += 1;
-                            lock_min = lock_min.min((*s).expire_at);
-                            if (*s).expire_at == 0 || (*s).val_len == 0 {
-                                problem = Some(format!("slot {i} holds a lock without a TTL or token"));
-                                break;
-                            }
-                        }
-                        if (*s).key_len as usize > kv.g.key_max || (*s).val_len as usize > kv.g.val_max {
-                            problem = Some(format!("slot {i} has a key or value length beyond the slot size"));
-                            break;
-                        }
-                        let fixed_size = match (*s).kind {
-                            KIND_BUCKET => Some(bucket::VAL_SIZE),
-                            KIND_ZSET => Some(std::mem::size_of::<ZsetVal>()),
-                            _ => None,
-                        };
-                        if fixed_size.is_some_and(|n| n != (*s).val_len as usize) {
-                            problem = Some(format!("slot {i} holds a value of the wrong size for its kind"));
-                            break;
-                        }
-                        if (*s).expire_at != 0 {
-                            with_ttl += 1;
-                        }
-                        if kv.shard_of((*s).hash) != shard || kv.hash_key(kv.key_of(s)) != (*s).hash {
-                            problem = Some(format!("slot {i} holds a key hashed to another shard"));
-                            break;
-                        }
-                        if kv.find(shard, (*s).hash, kv.key_of(s)) != Some(i) {
-                            problem = Some(format!("slot {i} is not reachable from its home slot"));
-                            break;
-                        }
-                        if (*s).kind == KIND_ZSET {
-                            let zv: ZsetVal = kv.read_val_as(s);
-                            let _z = kv.zset_lock(false);
-                            if let Err(e) = kv.zset_check(&zv) {
-                                problem = Some(format!("sorted set in slot {i}: {e}"));
-                                break;
-                            }
-                        }
-                    }
-                    let sh = kv.shard(shard);
-                    total += live as i64;
-                    problem.or_else(|| {
-                        ((*sh).count != live || (*sh).ttl_count != with_ttl || (*sh).locks != locks).then(|| {
-                            format!(
-                                "count {}/{}, ttl_count {}/{} and locks {}/{} (stored/actual)",
-                                (*sh).count, live, (*sh).ttl_count, with_ttl, (*sh).locks, locks
-                            )
-                        })
-                    })
-                    .or_else(|| {
-                        ((*sh).lock_min_expire > lock_min).then(|| {
-                            format!(
-                                "lock_min_expire {} is later than the earliest lock expiry {lock_min}",
-                                (*sh).lock_min_expire
-                            )
-                        })
-                    })
-                    .or_else(|| {
-                        (locks > kv.g.lock_cap_per_shard || live > kv.g.cap_per_shard).then(|| {
-                            format!("{live} entries / {locks} locks exceed the shard's capacity")
-                        })
-                    })
+        let global = kv.g.nshards <= VERIFY_GLOBAL_MAX_SHARDS;
+        let mut acc = Accounting::default();
+        let mut problem: Option<String> = None;
+        {
+            // Ascending shard order, then pool locks: the global lock order.
+            let all: Vec<_> = if global { (0..kv.g.nshards).map(|sh| kv.lock(sh, false)).collect() } else { Vec::new() };
+            for shard in 0..kv.g.nshards {
+                let _g = (!global).then(|| kv.lock(shard, false));
+                if let Some(p) = unsafe { verify_shard(&kv, shard, &mut acc) } {
+                    problem = Some(format!("shard {shard} is inconsistent: {p}"));
+                    break;
                 }
-            };
-            if let Some(p) = problem {
-                raise(ERRCODE_DATA_CORRUPTED, format!("pg_kv: shard {shard} is inconsistent: {p}"), None);
             }
+            if problem.is_none() {
+                let used = {
+                    let _z = kv.zset_lock(false);
+                    unsafe { kv.zpool.check() }
+                };
+                problem = match used {
+                    Err(p) => Some(format!("sorted-set element pool is inconsistent: {p}")),
+                    Ok(used) if global && used as u64 != acc.zset_elements => Some(format!(
+                        "sorted-set element pool has {used} nodes in use but the sorted sets hold {}",
+                        acc.zset_elements
+                    )),
+                    Ok(_) if global && acc.duplicate_owner => {
+                        Some("two sorted sets share one element-pool id".to_string())
+                    }
+                    Ok(_) => None,
+                };
+            }
+            drop(all);
         }
-        let pool = {
-            let _z = kv.zset_lock(false);
-            unsafe { kv.zset_pool_check() }
-        };
-        if let Err(p) = pool {
-            raise(ERRCODE_DATA_CORRUPTED, format!("pg_kv: sorted-set node pool is inconsistent: {p}"), None);
+        if let Some(p) = problem {
+            raise(ERRCODE_DATA_CORRUPTED, format!("pg_kv: {p}"), None);
         }
-        total
+        if !global {
+            notice!(
+                "pg_kv: pg_kv.shards > {VERIFY_GLOBAL_MAX_SHARDS}: element-pool totals were not cross-checked against the containers"
+            );
+        }
+        acc.live
     }
 
     #[pg_extern]
@@ -882,7 +926,7 @@ $$;
             h.evictions.load(Relaxed) as i64,
             h.expired.load(Relaxed) as i64,
             zset_members,
-            kv.g.z_nodes as i64,
+            kv.g.zpool.nodes as i64,
             kv.g.total as i64,
             locks,
             locks_fullest,
@@ -1074,6 +1118,7 @@ pub mod pg_test {
             "shared_preload_libraries='pg_kv'",
             "pg_kv.max_entries=1024",
             "pg_kv.shards=4",
+            "pg_kv.max_zset_members=512",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }
