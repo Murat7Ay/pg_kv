@@ -17,7 +17,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e; results accepted 2026-12-06) | yes | **no** (awaiting authorization) | no |
 | H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | yes | yes | yes (dea4bc3) | yes | **no** (awaiting authorization) | no |
 | P element pool | `refactor/element-pool` | yes | yes | yes | yes (30e29c3) | yes | **no** (awaiting authorization) | no | | | | | | |
-| 2 Hash | `feat/hash-data-type` | in progress | | | | | | |
+| 2 Hash | `feat/hash-data-type` | yes | yes | yes | yes (4621f8e) | yes | **no** (awaiting authorization) | no |
 | 3 Set | — | no | | | | | | |
 | 4 bytea/jsonb | — | no (D4 approved) | | | | | | |
 | 5 observability | — | no | | | | | | |
@@ -107,6 +107,26 @@ Pool review (requested before building on it):
   pool, verify under concurrent load.
 - Known limit: one LWLock per pool (no striping). Measured contention is
   deferred to the benchmark work (T2); striping would change only `pool.rs`.
+
+### PR 2 Hash, commit 4621f8e — `./ci/local.sh 15 16 17 18`, 2026-12-06
+
+Evidence: [`evidence/20261206-234821-4621f8e/`](evidence/20261206-234821-4621f8e/).
+
+| Major | Server | SQL suite (incl. 20k random ops vs SQL ground truth) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | Build warnings |
+|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 17/17 | 14 / 0 | 144 644 / 0 | 1000 | 0 | 0 |
+| 16 | 16.16 | pass | 17/17 | 14 / 0 | 108 998 / 0 | 1000 | 0 | 0 |
+| 17 | 17.12 | pass | 17/17 | 13 / 0 | 96 048 / 0 | 1000 | 0 | 0 |
+| 18 | 18.7 | pass | 17/17 | 13 / 0 | 107 051 / 0 | 1000 | 0 | 0 |
+
+All `#[pg_test]` runs executed; all pgbench runs 0 failed transactions.
+Memory (D7 check): on a default server `kv.stats().shmem_bytes` =
+`pg_shmem_allocations.size` = 89 093 680 bytes, `allocated_size` 80 bytes more
+(cache-line alignment); plus `shards + 2` LWLocks of 128 B in PostgreSQL's lock
+array. smoke.sql asserts the exact formula, the README formula (< 1 %) and the
+allocator overhead (≤ 128 B) on every run.
+Finding fixed during validation: `kv.verify()`'s duplicate-id check compared
+ids across pools; ids are unique per pool, so it is keyed by (kind, id).
 
 ## Technical debt
 
