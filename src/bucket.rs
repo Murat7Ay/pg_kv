@@ -68,7 +68,7 @@ impl Kv {
         match existing {
             Some(i) => {
                 let s = self.slot(shard, i);
-                self.release_value(s);
+                self.release_value(shard, s);
                 (*s).kind = KIND_BUCKET;
                 self.write_val_as(s, state);
                 self.set_expiry(shard, s, expire_at);

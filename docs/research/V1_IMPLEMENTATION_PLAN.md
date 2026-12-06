@@ -53,49 +53,108 @@ SQL API (new functions only; `kv.set` is unchanged):
 | Function | Returns | Semantics |
 |---|---|---|
 | `kv.set_nx(key, value, ttl interval = NULL)` | bool | Set only if no live key exists (any kind). Redis `SET NX` |
-| `kv.set_xx(key, value, ttl interval = NULL)` | bool | Set only if a live key exists (any kind, replaced by a string). Redis `SET XX` |
-| `kv.lock(key, token, ttl interval)` | bool | `SET NX` with mandatory TTL, entry pinned (not evictable) |
-| `kv.unlock(key, token)` | bool | Delete only if the live value equals `token` |
-| `kv.extend(key, token, ttl interval)` | bool | Reset TTL only if the live value equals `token` |
+| `kv.set_xx(key, value, ttl interval = NULL)` | bool | Set only if a live key exists (any kind except a live lock, which raises `55006`) |
+| `kv.lock(key, token, ttl interval)` | bool | Create a lock if no live key exists |
+| `kv.unlock(key, token)` | bool | Delete the lock only if the token matches |
+| `kv.extend(key, token, ttl interval)` | bool | Reset the TTL only if the token matches |
+| `kv.force_unlock(key)` | bool | Owner-only break-glass |
 
-Why not `kv.set(..., nx => true)`: adding a defaulted parameter to an overload of
-`kv.set` makes two-argument calls ambiguous ("function is not unique"), and changing
-`kv.set`'s return type from `void` to `boolean` needs `DROP FUNCTION` in the upgrade
-script. Separate names also make "NX and XX together" unrepresentable instead of an
-error case.
+#### Lock integrity: every mutation path
 
-Behaviour:
-- Locks are plain string keys: `kv.get(lock)` returns the token; `kv.ttl` works;
-  `kv.set` / `kv.del` on a lock key behave as on any key (and unpin it).
-- `ttl` must be positive and non-NULL for `lock` / `extend` (`22023`); a lock
-  without expiry is a deadlock waiting for a crashed client. Empty token → `22023`.
-- `unlock` / `extend` on a non-string live key → `42809` (WRONGTYPE); on a missing or
-  expired key → false.
-- **Pinned entries are never evicted.** If a shard is full of live pinned entries
-  after purging expired ones, the insert fails with `54000` instead of breaking
-  mutual exclusion. Pinned entries always have a TTL, so the sweeper reclaims them.
-- `now` is read after the shard lock is acquired for the lock primitives, so a long
-  lock wait cannot make an expired lock look live (or vice versa).
+The first version stored locks as strings with a "pinned" flag. The audit of every
+write path showed it did not protect ownership:
+- `kv.set`, `kv.set_xx` and `kv.del` replaced or removed a lock without the token.
+- `kv.expire(key, interval)` re-timed it.
+- `kv.expire(key, NULL)` made it permanent *and* evictable.
 
-Shared memory: `Slot.state: u32` becomes `state: u16, flags: u16` (slot header stays
-40 B); `FLAG_PINNED = 1`. `MAGIC` bumped. No new locks.
+Locks are now a separate kind (`KIND_LOCK`), and every write path checks for it:
 
-Concurrency: every operation is one critical section on one shard's exclusive lock;
-acquisition, comparison, TTL change and deletion are atomic with respect to other
-writers, expiry (expiry is evaluated inside the same critical section), the sweeper
-(takes the same lock) and eviction (pinned entries are skipped). `kv.set` /
-`kv.del` from another session can still overwrite or delete a lock — the same as in
-Redis — and the documentation says so.
+| Path | Live lock | Expired lock |
+|---|---|---|
+| `lock` | false | replaced in place by the new lock (quota checked) |
+| `unlock` / `extend` | acts only for the token | false |
+| `force_unlock` | removes | false |
+| `set`, `set_xx`, `del`, `expire` | `55006`, nothing changes | treated as missing (`set` overwrites, `del` removes and returns false) |
+| `set_nx` | false | overwrites |
+| `incr`, `zadd`, `zincrby`, `zrem`, `rate_limit` | `42809` | treated as missing |
+| `get`, `ttl` | read token / TTL | missing |
+| sweeper, insert-time purge, `kv.lock` purge | not touched | reclaimed |
+| eviction | never chosen | never chosen (it is reclaimed by the purge that precedes eviction) |
+| `flush` (owner-only) | removed | removed |
 
-Limitations to document: no fencing tokens (a paused owner whose lock expired can
-still act on external systems); all locks vanish on restart / failover; standbys
-have independent caches; not a consensus protocol.
+Invariants checked by `kv.verify()`:
+- a lock has `expire_at != 0` and a non-empty token;
+- `Shard.locks` equals the number of lock slots;
+- `locks ≤ lock_cap_per_shard` and `count ≤ cap_per_shard`.
 
-Tests: `test/locks.sql` (NX/XX matrix incl. expired keys and other kinds, lock /
-unlock / extend with right and wrong tokens, expiry and reacquisition, pin survives
-eviction pressure on the tiny server, `54000` when a shard is all locks, SQLSTATEs,
-`kv.verify()`), `test/lock_concurrency.sql` (pgbench: many clients compete for a few
-locks; a holder counter must never exceed 1).
+#### Capacity
+- `lock_cap_per_shard = cap_per_shard × pg_kv.lock_shard_percent / 100`, clamped to
+  `[1, cap_per_shard − 1]`, default 50 %. A full shard therefore always contains
+  evictable entries, so `kv.set` and every other ordinary insert keep the 0.1.0
+  guarantee that they never fail for lack of room.
+  (`insert_new` still returns `Result`, with a defensive `ShardFull`.)
+- `kv.lock` refuses with `54000` when the shard is at its quota *after* purging
+  expired entries of that shard. Expired locks therefore never keep holding the
+  quota, even if the sweeper is not running. A lock cannot become permanent:
+  `expire` refuses locks, and `extend` requires a positive TTL.
+- Observability: `kv.stats()` columns `locks` (gauge, includes expired
+  not-yet-reclaimed), `locks_fullest_shard` (gauge), `lock_capacity_per_shard`
+  (constant), `lock_rejections` (counter). Alert on
+  `locks_fullest_shard / lock_capacity_per_shard`.
+
+#### Concurrency
+Each operation is one critical section on the key's shard (exclusive LWLock); the
+clock is read after the lock is held. Only one shard lock is held at a time, and
+the sorted-set lock is taken only after it (when an expired sorted set is
+replaced), so the lock order is unchanged. Races with expiry, the sweeper (same
+lock), eviction (skips locks) and other writers (refused) cannot break exclusion.
+
+#### Tests
+- SQL: `test/locks.sql` (functional, every refused path with its SQLSTATE, ACL of `force_unlock`).
+- Mutual exclusion: `test/lock_concurrency*.sql` (32 clients).
+- Stress: `test/lock_stress.sql`.
+- Quota and reclamation on the tiny-limits server: `test/limits.sql`.
+- pgrx: 11 `#[pg_test]` in `src/tests.rs`, including deterministic on-demand
+  reclamation with the sweeper off.
+
+#### API trade-offs (D1, D1b)
+
+**NX/XX as separate functions vs options on `kv.set`.** The ways to add options to `kv.set` all have costs:
+- *Defaulted parameter on a new overload* (`kv.set(k, v, ttl DEFAULT NULL, mode text DEFAULT NULL)`
+  next to the existing one): every 2- and 3-argument call matches both overloads, so
+  PostgreSQL rejects existing calls with "function kv.set(...) is not unique". This breaks
+  every current caller.
+- *Mode as a required 4th argument* (`kv.set(k, v, ttl, mode)` returning boolean,
+  existing 3-argument function kept): existing calls keep resolving correctly. But the
+  conditional form must always spell a TTL (`kv.set(k, v, NULL, 'nx')`), the function
+  returns `void` or `boolean` depending on the argument count, and a mode string is
+  validated only at run time (`'nx'`, `'NX'`, typos). The NX+XX conflict needs a run-time
+  error.
+- *Changing `kv.set` itself* to return boolean with a `mode` parameter: the return
+  type cannot change with `CREATE OR REPLACE`. The upgrade script would have to `DROP`
+  `kv.set`, which breaks views and `SECURITY DEFINER` wrappers that depend on it, and the
+  .NET client's typed reader.
+- *Separate functions* (chosen): there is no overload resolution at all, the return type
+  is a plain boolean, and NX+XX together cannot even be expressed. Redis users map
+  `SET k v NX` → `kv.set_nx(k, v)` directly. The cost is two more function names.
+
+Recommendation: keep `kv.set_nx` / `kv.set_xx`.
+
+**`interval` vs `ttl_ms bigint` for lock TTLs.** Every existing TTL parameter
+(`kv.set`, `kv.expire`, `kv.rate_limit`'s `per`) is an `interval`, and `kv.ttl`
+returns milliseconds, like Redis `PTTL`. Choosing `interval` for locks:
+- Consistent with the rest of the API, so one type serves every TTL argument.
+- Self-describing: `interval '30 seconds'` cannot be mistaken for seconds vs ms. A bare
+  `30000` can.
+- Callers with milliseconds write `30000 * interval '1 ms'` or `make_interval(secs => ms / 1000.0)`.
+  Drivers map `TimeSpan`/`Duration` to `interval` natively (Npgsql, JDBC, psycopg).
+- Downside: a little more typing for ms-native callers, and `kv.ttl` reports in ms
+  while the setters take intervals (already true in 0.1.0).
+
+A `bigint` overload (`kv.lock(text, text, bigint)`) would make an untyped literal
+ambiguous (`kv.lock('k', 't', '30000')` matches both). An integer literal would
+silently mean ms in one function and nothing in the others. Recommendation: keep
+`interval` only.
 
 ### H1 — Clock, sweeper, hash hardening (no API change)
 - TTL and `last_access` from `clock_gettime(CLOCK_MONOTONIC)`; `kv.ttl` math is
@@ -156,9 +215,9 @@ decision D6. Bloom/Cuckoo/CMS/Top-K: fixed region allocation per structure, size
 
 | # | Decision | Recommendation | Status |
 |---|---|---|---|
-| D1 | NX/XX API shape | Separate `kv.set_nx` / `kv.set_xx`; `kv.set` unchanged | Implemented in PR 1, open for review there |
-| D1b | Lock TTL type | `interval`, like `kv.set` / `kv.expire` (roadmap said `ttl_ms`) | Same |
-| D1c | Locks evictable? | No: pinned; full shard of locks → `54000` | Same |
+| D1 | NX/XX API shape | Separate `kv.set_nx` / `kv.set_xx`; `kv.set` unchanged (trade-offs in §3 PR 1) | Recommended, awaiting approval |
+| D1b | Lock TTL type | `interval`, like `kv.set` / `kv.expire` (roadmap said `ttl_ms`) | Recommended, awaiting approval |
+| D1c | Lock protection | Separate kind; ordinary writes refuse live locks (`55006`); never evicted; per-shard quota so ordinary writes never fail | Implemented in PR 1 |
 | D2 | Pool locking | Striped pools, one partition per stripe | Decide in PR P |
 | D3 | Hash/Set pool shared or separate per type | Separate instances, separate GUCs | Decide in PR P |
 | D4 | bytea/jsonb API | Separate functions (`set_bytea`, `get_bytea`, `set_jsonb`, `get_jsonb`): `kv.set(text, jsonb)` overloads make untyped literals ambiguous | **Needs approval before PR 4** |

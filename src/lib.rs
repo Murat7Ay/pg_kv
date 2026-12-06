@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use lock::SetCond;
 use store::{
-    as_bytes, hash_key, is_expired, raise, Geometry, Kv, KvError, EMPTY, FLAGS_KNOWN, FLAG_PINNED, KIND_BUCKET,
+    as_bytes, hash_key, is_expired, raise, Geometry, Kv, KvError, EMPTY, KIND_BUCKET, KIND_LOCK, KIND_MAX,
     KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
@@ -38,6 +38,7 @@ static SHARDS: GucSetting<i32> = GucSetting::<i32>::new(64);
 static SWEEP_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(1000);
 static MAX_ZSET_MEMBERS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
 static MAX_MEMBER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
+static LOCK_SHARD_PERCENT: GucSetting<i32> = GucSetting::<i32>::new(50);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -51,6 +52,7 @@ fn geometry() -> Geometry {
         SHARDS.get(),
         MAX_ZSET_MEMBERS.get(),
         MAX_MEMBER_BYTES.get(),
+        LOCK_SHARD_PERCENT.get(),
     )
 }
 
@@ -133,7 +135,7 @@ fn zset_upsert(key: &str, member: &str, f: impl FnOnce(Option<f64>) -> f64) -> (
                 Some(i) => {
                     let s = kv.slot(shard, i);
                     if is_expired(s, now) {
-                        kv.release_value(s);
+                        kv.release_value(shard, s);
                         kv.set_expiry(shard, s, 0);
                         kv.write_val_as(s, ZsetVal::new(kv.new_zid()));
                         (*s).kind = KIND_ZSET;
@@ -213,14 +215,14 @@ fn with_key_locked<R>(key: &[u8], f: impl FnOnce(&Kv, u32, u64, i64) -> Result<R
 }
 
 /// Shared body of set_nx, set_xx and lock.
-fn set_cond_core(key: &str, value: &str, ttl: Option<Interval>, cond: SetCond, pin: bool) -> bool {
+fn set_cond_core(key: &str, value: &str, ttl: Option<Interval>, cond: SetCond, lock: bool) -> bool {
     let kv = kv();
     let (key, val) = (key.as_bytes(), value.as_bytes());
     kv.check_sizes(key, Some(val));
     let ttl_us = ttl.as_ref().map(interval_to_micros);
     let done = with_key_locked(key, |kv, shard, hash, now| unsafe {
         let expire_at = ttl_us.map_or(0, |t| now.saturating_add(t));
-        kv.set_cond(shard, hash, key, val, expire_at, now, cond, pin)
+        kv.set_cond(shard, hash, key, val, expire_at, now, cond, lock)
     });
     if done {
         unsafe { (*kv.hdr).sets.fetch_add(1, Relaxed) };
@@ -280,11 +282,12 @@ mod kv {
                 match kv.find(shard, hash, key) {
                     Some(i) if !is_expired(kv.slot(shard, i), now) => {
                         let s = kv.slot(shard, i);
-                        if (*s).kind != KIND_STRING {
+                        if (*s).kind != KIND_STRING && (*s).kind != KIND_LOCK {
                             Err(KvError::WrongType)
                         } else {
                             (*s).last_access.store(now, Relaxed);
-                            // String values only ever come from text arguments or integers.
+                            // String values and lock tokens only ever come from
+                            // text arguments or integers.
                             Ok(Some(String::from_utf8_unchecked(kv.val_of(s).to_vec())))
                         }
                     }
@@ -331,7 +334,6 @@ mod kv {
                                 Some(None) => Err(KvError::Overflow),
                                 Some(Some(next)) => {
                                     kv.write_val(s, next.to_string().as_bytes());
-                                    (*s).flags = 0; // a rewritten value is no longer a lock
                                     (*s).last_access.store(now, Relaxed);
                                     Ok(next)
                                 }
@@ -340,7 +342,7 @@ mod kv {
                     }
                     Some(i) => {
                         let s = kv.slot(shard, i);
-                        kv.release_value(s);
+                        kv.release_value(shard, s);
                         kv.write_val(s, delta.to_string().as_bytes());
                         kv.set_expiry(shard, s, 0);
                         (*s).last_access.store(now, Relaxed);
@@ -372,9 +374,9 @@ mod kv {
 
     // ------------------------------------------------------------------ locks
 
-    /// Takes the lock `key` for `token` if nobody holds it; it expires after
-    /// `ttl` unless extended. Lock entries are never evicted. Returns whether
-    /// the lock was acquired.
+    /// Takes the lock `key` for `token` if no live key exists; it expires after
+    /// `ttl` unless extended. Locks are never evicted, and only unlock/extend
+    /// with the token can change them. Returns whether the lock was acquired.
     #[pg_extern]
     fn lock(key: &str, token: &str, ttl: Interval) -> bool {
         let kv = super::kv();
@@ -415,9 +417,22 @@ mod kv {
         })
     }
 
+    /// Removes a live lock whatever its token (break-glass for a stuck owner).
+    /// Owner-only, like kv.flush(). Returns whether a live lock was removed.
+    #[pg_extern]
+    fn force_unlock(key: &str) -> bool {
+        let kv = super::kv();
+        let key = key.as_bytes();
+        if key.len() > kv.g.key_max {
+            return false;
+        }
+        with_key_locked(key, |kv, shard, hash, now| unsafe { kv.force_unlock(shard, hash, key, now) })
+    }
+
     // ------------------------------------------------------------- any kind
 
-    /// Deletes the key. Returns true if a live entry was removed.
+    /// Deletes the key. Returns true if a live entry was removed. A live lock
+    /// is not deleted (55006): use kv.unlock with its token.
     #[pg_extern]
     fn del(key: &str) -> bool {
         let kv = super::kv();
@@ -425,20 +440,20 @@ mod kv {
         if key.len() > kv.g.key_max {
             return false;
         }
-        let hash = hash_key(key);
-        let shard = kv.shard_of(hash);
-        let now = now();
-        let _g = kv.lock(shard, true);
-        unsafe {
+        with_key_locked(key, |kv, shard, hash, now| unsafe {
             match kv.find(shard, hash, key) {
                 Some(i) => {
-                    let live = !is_expired(kv.slot(shard, i), now);
+                    let s = kv.slot(shard, i);
+                    let live = !is_expired(s, now);
+                    if live && (*s).kind == KIND_LOCK {
+                        return Err(KvError::Locked);
+                    }
                     kv.remove_at(shard, i);
-                    live
+                    Ok(live)
                 }
-                None => false,
+                None => Ok(false),
             }
-        }
+        })
     }
 
     /// Remaining time to live in milliseconds, like Redis PTTL:
@@ -487,16 +502,26 @@ mod kv {
         };
         let hash = hash_key(key);
         let shard = kv.shard_of(hash);
-        let _g = kv.lock(shard, true);
-        unsafe {
-            match kv.find(shard, hash, key) {
-                Some(i) if !is_expired(kv.slot(shard, i), now) => {
-                    kv.set_expiry(shard, kv.slot(shard, i), expire_at);
-                    true
+        let result = {
+            let _g = kv.lock(shard, true);
+            unsafe {
+                match kv.find(shard, hash, key) {
+                    Some(i) if !is_expired(kv.slot(shard, i), now) => {
+                        let s = kv.slot(shard, i);
+                        if (*s).kind == KIND_LOCK {
+                            // Only the owner may change a lock's TTL (kv.extend), and
+                            // a lock must never lose its TTL.
+                            Err(KvError::Locked)
+                        } else {
+                            kv.set_expiry(shard, s, expire_at);
+                            Ok(true)
+                        }
+                    }
+                    _ => Ok(false),
                 }
-                _ => false,
             }
-        }
+        };
+        result.unwrap_or_else(|e| e.raise())
     }
 
     // ---------------------------------------------------------- rate limiting
@@ -672,6 +697,7 @@ mod kv {
         r#"
 REVOKE EXECUTE ON FUNCTION kv.flush() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kv.verify() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kv.force_unlock(text) FROM PUBLIC;
 
 DO $$
 BEGIN
@@ -712,7 +738,7 @@ $$;
             let problem: Option<String> = {
                 let _g = kv.lock(shard, false);
                 unsafe {
-                    let (mut live, mut with_ttl) = (0u32, 0u32);
+                    let (mut live, mut with_ttl, mut locks) = (0u32, 0u32, 0u32);
                     let mut problem = None;
                     for i in 0..kv.g.slots_per_shard {
                         let s = kv.slot(shard, i);
@@ -724,17 +750,16 @@ $$;
                             break;
                         }
                         live += 1;
-                        if (*s).kind > KIND_ZSET {
+                        if (*s).kind > KIND_MAX {
                             problem = Some(format!("slot {i} has an unknown kind {}", (*s).kind));
                             break;
                         }
-                        if (*s).flags & !FLAGS_KNOWN != 0 {
-                            problem = Some(format!("slot {i} has unknown flags {:#x}", (*s).flags));
-                            break;
-                        }
-                        if (*s).flags & FLAG_PINNED != 0 && ((*s).kind != KIND_STRING || (*s).expire_at == 0) {
-                            problem = Some(format!("slot {i} is a pinned entry that is not a string with a TTL"));
-                            break;
+                        if (*s).kind == KIND_LOCK {
+                            locks += 1;
+                            if (*s).expire_at == 0 || (*s).val_len == 0 {
+                                problem = Some(format!("slot {i} holds a lock without a TTL or token"));
+                                break;
+                            }
                         }
                         if (*s).key_len as usize > kv.g.key_max || (*s).val_len as usize > kv.g.val_max {
                             problem = Some(format!("slot {i} has a key or value length beyond the slot size"));
@@ -772,11 +797,16 @@ $$;
                     let sh = kv.shard(shard);
                     total += live as i64;
                     problem.or_else(|| {
-                        ((*sh).count != live || (*sh).ttl_count != with_ttl).then(|| {
+                        ((*sh).count != live || (*sh).ttl_count != with_ttl || (*sh).locks != locks).then(|| {
                             format!(
-                                "count {}/{} and ttl_count {}/{} (stored/actual)",
-                                (*sh).count, live, (*sh).ttl_count, with_ttl
+                                "count {}/{}, ttl_count {}/{} and locks {}/{} (stored/actual)",
+                                (*sh).count, live, (*sh).ttl_count, with_ttl, (*sh).locks, locks
                             )
+                        })
+                    })
+                    .or_else(|| {
+                        (locks > kv.g.lock_cap_per_shard || live > kv.g.cap_per_shard).then(|| {
+                            format!("{live} entries / {locks} locks exceed the shard's capacity")
                         })
                     })
                 }
@@ -809,13 +839,20 @@ $$;
             name!(zset_members, i64),
             name!(zset_capacity, i64),
             name!(shmem_bytes, i64),
+            name!(locks, i64),
+            name!(locks_fullest_shard, i64),
+            name!(lock_capacity_per_shard, i64),
+            name!(lock_rejections, i64),
         ),
     > {
         let kv = super::kv();
-        let mut entries = 0i64;
+        let (mut entries, mut locks, mut locks_fullest) = (0i64, 0i64, 0i64);
         for shard in 0..kv.g.nshards {
             let _g = kv.lock(shard, false);
-            entries += unsafe { (*kv.shard(shard)).count } as i64;
+            let sh = unsafe { &*kv.shard(shard) };
+            entries += sh.count as i64;
+            locks += sh.locks as i64;
+            locks_fullest = locks_fullest.max(sh.locks as i64);
         }
         let zset_members = {
             let _z = kv.zset_lock(false);
@@ -833,6 +870,10 @@ $$;
             zset_members,
             kv.g.z_nodes as i64,
             kv.g.total as i64,
+            locks,
+            locks_fullest,
+            kv.g.lock_cap_per_shard as i64,
+            h.lock_rejections.load(Relaxed) as i64,
         ))
     }
 }
@@ -967,6 +1008,15 @@ pub extern "C-unwind" fn _PG_init() {
         65535,
     );
 
+    define_int(
+        c"pg_kv.lock_shard_percent",
+        c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
+        c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
+        &LOCK_SHARD_PERCENT,
+        1,
+        90,
+    );
+
     unsafe {
         PREV_SHMEM_REQUEST_HOOK = pg_sys::shmem_request_hook;
         pg_sys::shmem_request_hook = Some(kv_shmem_request);
@@ -982,11 +1032,24 @@ pub extern "C-unwind" fn _PG_init() {
         .load();
 }
 
+#[cfg(any(test, feature = "pg_test"))]
+#[pg_schema]
+mod tests {
+    include!("tests.rs");
+}
+
 #[cfg(test)]
 pub mod pg_test {
     pub fn setup(_options: Vec<&str>) {}
 
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec!["shared_preload_libraries='pg_kv'"]
+        // Tiny limits and a sweeper that never runs during the tests, so
+        // capacity and on-demand reclamation are deterministic (see tests.rs).
+        vec![
+            "shared_preload_libraries='pg_kv'",
+            "pg_kv.max_entries=1024",
+            "pg_kv.shards=4",
+            "pg_kv.sweep_interval_ms=3600000",
+        ]
     }
 }

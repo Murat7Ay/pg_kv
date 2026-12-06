@@ -19,20 +19,20 @@ pub const MAGIC: u64 = 0x7067_6b76_0000_0003;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 
-pub const EMPTY: u16 = 0;
-pub const LIVE: u16 = 1;
-
-/// Slot flag: the entry is never evicted (locks taken with `kv.lock`). Pinned
-/// entries always carry a TTL, so expiry still reclaims them. Any write that
-/// replaces the value clears the flag.
-pub const FLAG_PINNED: u16 = 1;
-pub const FLAGS_KNOWN: u16 = FLAG_PINNED;
+pub const EMPTY: u32 = 0;
+pub const LIVE: u32 = 1;
 
 /// Value kinds. As in Redis, an operation on a key holding another kind fails
 /// with WRONGTYPE, while `set` and `del` work on any kind.
 pub const KIND_STRING: u32 = 0;
 pub const KIND_BUCKET: u32 = 1;
 pub const KIND_ZSET: u32 = 2;
+/// A lock taken with `kv.lock`: the value is the owner's token and there is
+/// always a TTL. Only `kv.unlock` / `kv.extend` with the token, expiry, the
+/// owner-only `kv.force_unlock` and `kv.flush` can change or remove it; it is
+/// never evicted. See `lock.rs`.
+pub const KIND_LOCK: u32 = 3;
+pub const KIND_MAX: u32 = KIND_LOCK;
 
 #[repr(C)]
 pub struct Header {
@@ -42,6 +42,8 @@ pub struct Header {
     pub sets: AtomicU64,
     pub evictions: AtomicU64,
     pub expired: AtomicU64,
+    /// kv.lock calls refused because the key's shard was at its lock quota.
+    pub lock_rejections: AtomicU64,
 }
 
 /// Per-shard bookkeeping, protected by the shard's LWLock.
@@ -52,13 +54,15 @@ pub struct Shard {
     pub ttl_count: u32,
     /// Where the next eviction sample starts, so evictions rotate through the shard.
     pub hand: u32,
+    /// Entries of KIND_LOCK, live or expired but not yet reclaimed. Kept at or
+    /// below `Geometry::lock_cap_per_shard`.
+    pub locks: u32,
 }
 
 /// Slot header; the key bytes follow it, then the value bytes at `key_max`.
 #[repr(C)]
 pub struct Slot {
-    pub state: u16,
-    pub flags: u16,
+    pub state: u32,
     pub key_len: u32,
     pub val_len: u32,
     pub kind: u32,
@@ -74,6 +78,9 @@ pub struct Geometry {
     pub nshards: u32,
     pub slots_per_shard: u32,
     pub cap_per_shard: u32,
+    /// Most lock entries a shard may hold. Below `cap_per_shard`, so a full
+    /// shard always has evictable entries and ordinary inserts never fail.
+    pub lock_cap_per_shard: u32,
     pub key_max: usize,
     pub val_max: usize,
     pub slot_size: usize,
@@ -98,6 +105,7 @@ impl Geometry {
         shards: i32,
         zset_members: i32,
         member_max: i32,
+        lock_percent: i32,
     ) -> Self {
         let nshards = shards.max(1) as u32;
         let max_entries = max_entries.max(1) as u64;
@@ -105,6 +113,10 @@ impl Geometry {
         // Stay at most ~75% full so probes are short, and guarantee at least one
         // empty slot per shard so every probe sequence terminates.
         let slots_per_shard = (cap_per_shard as u64 * 4).div_ceil(3) as u32 + 1;
+        // At least one non-lock entry must fit, so eviction always finds a victim.
+        let lock_percent = lock_percent.clamp(1, 90) as u64;
+        let lock_cap_per_shard =
+            ((cap_per_shard as u64 * lock_percent / 100) as u32).clamp(1, cap_per_shard.saturating_sub(1).max(1));
         let key_max = key_max as usize;
         let val_max = val_max as usize;
         let slot_size = align_up(size_of::<Slot>() + key_max + val_max, 8);
@@ -123,6 +135,7 @@ impl Geometry {
             nshards,
             slots_per_shard,
             cap_per_shard,
+            lock_cap_per_shard,
             key_max,
             val_max,
             slot_size,
@@ -197,8 +210,13 @@ pub enum KvError {
     Overflow,
     PoolFull,
     NotANumber,
-    /// The shard is at capacity and holds only pinned (non-evictable) entries.
-    ShardPinned,
+    /// kv.lock: the key's shard already holds its quota of live locks.
+    LockQuota,
+    /// A write without the token on a key that holds a live lock.
+    Locked,
+    /// The shard is full and nothing in it can be evicted (should not happen:
+    /// the lock quota keeps evictable entries in every full shard).
+    ShardFull,
 }
 
 impl KvError {
@@ -220,10 +238,20 @@ impl KvError {
             KvError::NotANumber => {
                 raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: resulting score is not a number", None)
             }
-            KvError::ShardPinned => raise(
+            KvError::LockQuota => raise(
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-                "pg_kv: no room for a new key: its shard is full of locks, which are never evicted",
-                Some("Raise pg_kv.max_entries (requires a restart), release locks, or use shorter lock TTLs."),
+                "pg_kv: too many live locks in this key's shard",
+                Some("Release locks, use shorter lock TTLs, or raise pg_kv.max_entries or pg_kv.lock_shard_percent (requires a restart)."),
+            ),
+            KvError::Locked => raise(
+                ERRCODE_OBJECT_IN_USE,
+                "pg_kv: key holds a lock; only kv.unlock or kv.extend with its token can change it",
+                Some("Wait for the lock to expire, release it with its token, or as the extension owner use kv.force_unlock()."),
+            ),
+            KvError::ShardFull => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "pg_kv: no room for a new key: nothing in its shard can be evicted",
+                None,
             ),
         }
     }
@@ -376,12 +404,7 @@ impl Kv {
     }
 
     /// Changes a live slot's expiry and keeps the shard's `ttl_count` in step.
-    /// Removing the TTL also unpins the entry: a pinned entry without expiry
-    /// could never be reclaimed.
     pub unsafe fn set_expiry(&self, shard: u32, s: *mut Slot, expire_at: i64) {
-        if expire_at == 0 {
-            (*s).flags &= !FLAG_PINNED;
-        }
         let sh = self.shard(shard);
         match ((*s).expire_at != 0, expire_at != 0) {
             (false, true) => (*sh).ttl_count += 1,
@@ -391,17 +414,27 @@ impl Kv {
         (*s).expire_at = expire_at;
     }
 
-    /// Frees whatever the slot's value owns outside the slot (sorted-set nodes)
-    /// and turns it back into a plain string slot. Needs the shard's exclusive
-    /// lock and takes the sorted-set lock, so callers must not hold that one
-    /// unless they cleared `kind` first.
-    pub unsafe fn release_value(&self, s: *mut Slot) {
-        if (*s).kind == KIND_ZSET {
-            let _z = self.zset_lock(true);
-            self.zset_free_locked(s);
+    /// Frees whatever the slot's value owns outside the slot (sorted-set nodes,
+    /// the shard's lock count) and turns it back into a plain string slot. Needs
+    /// the shard's exclusive lock and takes the sorted-set lock, so callers must
+    /// not hold that one unless they cleared `kind` first.
+    pub unsafe fn release_value(&self, shard: u32, s: *mut Slot) {
+        match (*s).kind {
+            KIND_ZSET => {
+                let _z = self.zset_lock(true);
+                self.zset_free_locked(s);
+            }
+            KIND_LOCK => (*self.shard(shard)).locks -= 1,
+            _ => {}
         }
         (*s).kind = KIND_STRING;
-        (*s).flags = 0;
+    }
+
+    /// Turns a released (string) slot into a lock and counts it. The caller has
+    /// made sure the shard is below its lock quota.
+    pub unsafe fn make_lock(&self, shard: u32, s: *mut Slot) {
+        (*s).kind = KIND_LOCK;
+        (*self.shard(shard)).locks += 1;
     }
 
     unsafe fn copy_slot(&self, src: *mut Slot, dst: *mut Slot) {
@@ -437,7 +470,7 @@ impl Kv {
     pub unsafe fn remove_at(&self, shard: u32, idx: u32) {
         let n = self.g.slots_per_shard;
         let victim = self.slot(shard, idx);
-        self.release_value(victim);
+        self.release_value(shard, victim);
         if (*victim).expire_at != 0 {
             (*self.shard(shard)).ttl_count -= 1;
         }
@@ -485,7 +518,7 @@ impl Kv {
     }
 
     /// Sampled LRU: evict the least recently used of the next few live entries
-    /// that are not pinned. Returns false when every live entry is pinned.
+    /// that are not locks. Returns false when every live entry is a lock.
     unsafe fn evict_one(&self, shard: u32) -> bool {
         let sh = self.shard(shard);
         let mut i = (*sh).hand % self.g.slots_per_shard;
@@ -493,7 +526,7 @@ impl Kv {
         let mut sampled = 0;
         for _ in 0..self.g.slots_per_shard {
             let s = self.slot(shard, i);
-            if (*s).state == LIVE && (*s).flags & FLAG_PINNED == 0 {
+            if (*s).state == LIVE && (*s).kind != KIND_LOCK {
                 let t = (*s).last_access.load(Relaxed);
                 if victim.map_or(true, |(_, vt)| t < vt) {
                     victim = Some((i, t));
@@ -535,8 +568,11 @@ impl Kv {
         if (*sh).count >= self.g.cap_per_shard {
             self.purge_expired(shard, now);
         }
+        if kind == KIND_LOCK && (*sh).locks >= self.g.lock_cap_per_shard {
+            return Err(KvError::LockQuota);
+        }
         if (*sh).count >= self.g.cap_per_shard && !self.evict_one(shard) {
-            return Err(KvError::ShardPinned);
+            return Err(KvError::ShardFull);
         }
         let mut i = self.home(hash);
         while (*self.slot(shard, i)).state != EMPTY {
@@ -544,8 +580,10 @@ impl Kv {
         }
         let s = self.slot(shard, i);
         (*s).state = LIVE;
-        (*s).flags = 0; // the slot may hold stale flags from its previous entry
         (*s).kind = kind;
+        if kind == KIND_LOCK {
+            (*sh).locks += 1;
+        }
         (*s).key_len = key.len() as u32;
         (*s).hash = hash;
         (*s).expire_at = 0; // the slot may hold a stale expiry from its previous entry
@@ -557,7 +595,8 @@ impl Kv {
         Ok(i)
     }
 
-    /// `set`: stores a string, replacing a value of any kind and its TTL.
+    /// `set`: stores a string, replacing a value of any kind and its TTL, except
+    /// a live lock.
     pub unsafe fn upsert_string(
         &self,
         shard: u32,
@@ -570,7 +609,10 @@ impl Kv {
         match self.find(shard, hash, key) {
             Some(i) => {
                 let s = self.slot(shard, i);
-                self.release_value(s);
+                if (*s).kind == KIND_LOCK && !is_expired(s, now) {
+                    return Err(KvError::Locked);
+                }
+                self.release_value(shard, s);
                 self.write_val(s, val);
                 self.set_expiry(shard, s, expire_at);
                 (*s).last_access.store(now, Relaxed);
@@ -585,7 +627,7 @@ impl Kv {
         for i in 0..self.g.slots_per_shard {
             let s = self.slot(shard, i);
             if (*s).state == LIVE {
-                self.release_value(s);
+                self.release_value(shard, s);
                 (*s).state = EMPTY;
             }
         }
@@ -593,6 +635,7 @@ impl Kv {
         let removed = (*sh).count;
         (*sh).count = 0;
         (*sh).ttl_count = 0;
+        (*sh).locks = 0;
         removed
     }
 }

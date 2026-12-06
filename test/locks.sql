@@ -98,19 +98,106 @@ BEGIN
   ASSERT kv.unlock('lke', 'b');
 END $$;
 
--- a lock is a string key: kv.set, kv.del and kv.expire act on it like on any key
+-- only the token holder can change a live lock: every other write path refuses
+-- (55006 for generic writes, WRONGTYPE for type-specific ones)
 DO $$
+DECLARE
+  stmt text;
 BEGIN
   ASSERT kv.lock('lks', 'a', interval '1 hour');
-  PERFORM kv.set('lks', 'other');
-  ASSERT NOT kv.unlock('lks', 'a'), 'overwritten lock cannot be unlocked with the old token';
-  ASSERT kv.del('lks');
-  ASSERT kv.lock('lks', 'a', interval '1 hour');
-  ASSERT kv.expire('lks', NULL) AND kv.ttl('lks') = -1, 'expire NULL removes the ttl (and the pin)';
+  FOREACH stmt IN ARRAY ARRAY[
+    $s$kv.set('lks', 'other')$s$,
+    $s$kv.set('lks', 'other', interval '1 second')$s$,
+    $s$kv.set_xx('lks', 'other')$s$,
+    $s$kv.del('lks')$s$,
+    $s$kv.expire('lks', interval '1 second')$s$,
+    $s$kv.expire('lks', NULL)$s$]
+  LOOP
+    BEGIN
+      EXECUTE 'SELECT ' || stmt;
+      RAISE EXCEPTION 'accepted on a live lock: %', stmt;
+    EXCEPTION WHEN object_in_use THEN
+      IF SQLERRM NOT LIKE '%holds a lock%' THEN RAISE; END IF;
+    END;
+  END LOOP;
+  FOREACH stmt IN ARRAY ARRAY[
+    $s$kv.incr('lks')$s$,
+    $s$kv.zadd('lks', 'm', 1)$s$,
+    $s$kv.rate_limit('lks', 5, interval '1 minute')$s$]
+  LOOP
+    BEGIN
+      EXECUTE 'SELECT ' || stmt;
+      RAISE EXCEPTION 'accepted on a live lock: %', stmt;
+    EXCEPTION WHEN wrong_object_type THEN NULL;
+    END;
+  END LOOP;
+  ASSERT NOT kv.set_nx('lks', 'other'), 'set_nx sees the lock as existing';
+  ASSERT kv.get('lks') = 'a' AND kv.ttl('lks') > 3500000, 'the lock is unchanged';
   ASSERT kv.unlock('lks', 'a');
+
+  -- a plain string is not a lock, even if it holds the token
   ASSERT kv.set_nx('lkn', 'tok', interval '1 hour');
-  ASSERT kv.unlock('lkn', 'tok'), 'unlock works on a key created with set_nx';
+  BEGIN
+    PERFORM kv.unlock('lkn', 'tok');
+    RAISE EXCEPTION 'unlock on a string accepted';
+  EXCEPTION WHEN wrong_object_type THEN NULL;
+  END;
+  ASSERT kv.del('lkn');
 END $$;
+
+-- an expired lock is just a missing key for every write path
+DO $$
+BEGIN
+  ASSERT kv.lock('lkx1', 'a', interval '50 milliseconds');
+  ASSERT kv.lock('lkx2', 'a', interval '50 milliseconds');
+  ASSERT kv.lock('lkx3', 'a', interval '50 milliseconds');
+END $$;
+SELECT pg_sleep(0.1);
+DO $$
+BEGIN
+  PERFORM kv.set('lkx1', 'v');
+  ASSERT kv.get('lkx1') = 'v', 'kv.set replaces an expired lock';
+  ASSERT NOT kv.del('lkx2'), 'kv.del of an expired lock reports missing';
+  ASSERT kv.incr('lkx3') = 1, 'incr on an expired lock starts at 0';
+  PERFORM kv.del('lkx1');
+  PERFORM kv.del('lkx3');
+END $$;
+
+-- break-glass: kv.force_unlock removes any live lock, owner-only
+DO $$
+BEGIN
+  ASSERT kv.lock('lkf', 'a', interval '1 hour');
+  ASSERT kv.force_unlock('lkf'), 'force_unlock removes the lock';
+  ASSERT NOT kv.force_unlock('lkf'), 'nothing left to remove';
+  ASSERT kv.get('lkf') IS NULL;
+  PERFORM kv.set('lkf', 'v');
+  BEGIN
+    PERFORM kv.force_unlock('lkf');
+    RAISE EXCEPTION 'force_unlock on a string accepted';
+  EXCEPTION WHEN wrong_object_type THEN NULL;
+  END;
+  PERFORM kv.del('lkf');
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'kv_lock_app') THEN
+    DROP OWNED BY kv_lock_app;
+    DROP ROLE kv_lock_app;
+  END IF;
+END $$;
+CREATE ROLE kv_lock_app;
+GRANT USAGE ON SCHEMA kv TO kv_lock_app;
+SET ROLE kv_lock_app;
+DO $$
+BEGIN
+  ASSERT kv.lock('lkacl', 'a', interval '1 hour'), 'a role with USAGE can lock';
+  BEGIN
+    PERFORM kv.force_unlock('lkacl');
+    RAISE EXCEPTION 'force_unlock allowed for a non-owner';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  ASSERT kv.unlock('lkacl', 'a');
+END $$;
+RESET ROLE;
+DROP OWNED BY kv_lock_app;
+DROP ROLE kv_lock_app;
 
 -- WRONGTYPE and argument validation
 DO $$
@@ -215,6 +302,7 @@ BEGIN
     ASSERT kv.get('pin:' || i) = 't' || i, 'lock evicted: pin:' || i;
   END LOOP;
   ASSERT kv.verify() <= cap, 'invariants under eviction with locks';
+  ASSERT (SELECT locks FROM kv.stats()) = 200, 'stats count the locks';
   PERFORM kv.flush();
 END $$;
 

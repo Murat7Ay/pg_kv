@@ -70,18 +70,58 @@ SELECT kv.extend('lock:invoice:7', 'worker-a', interval '30 seconds'); -- true o
 SELECT kv.unlock('lock:invoice:7', 'worker-a');                        -- true only for the owner
 ```
 
-How they behave:
-- `set_nx` / `set_xx` treat a live key of **any kind** as existing and an expired key as missing; `set_xx` replaces a sorted set or token bucket by the string. Both return whether they stored the value. `kv.set` itself is unchanged.
-- A lock is a string key whose value is the owner's token, so `kv.get` shows the owner and `kv.ttl` the time left. `lock` succeeds only when no live key exists, and always needs a positive TTL.
-- `unlock` and `extend` act only when the stored value equals the token. A wrong token returns false and changes nothing; a key of another kind raises WRONGTYPE. An expired lock cannot be extended: take it again with `lock`.
-- Each call is one atomic step under the key's shard lock, with the expiry check inside the same step, so two sessions can never both acquire a lock, and an owner whose lock expired cannot release or extend the next owner's lock.
-- **Locks are never evicted.** Other keys are evicted around them. If one shard fills up entirely with live locks, new keys in that shard fail with `54000` until locks are released or expire.
-- `kv.set`, `kv.del` and `kv.expire` work on a lock key like on any other key, so they can break a lock, as in Redis. `kv.expire(key, NULL)` also makes it evictable again.
+How `set_nx` / `set_xx` behave:
+- A live key of **any kind** counts as existing, and an expired key counts as missing.
+- `set_xx` replaces a string, sorted set or token bucket by the string, but not a live lock.
+- Both return whether they stored the value. `kv.set` itself is unchanged.
+
+**Locks** are their own kind of key: the value is the owner's token, and there is always a TTL. Only the token holder can change a live lock:
+
+| Operation on a key holding a live lock | Result |
+|---|---|
+| `kv.lock` (any token) | `false`: already held. Locks are not reentrant |
+| `kv.unlock` / `kv.extend` with the token | releases it / sets a new TTL from now |
+| `kv.unlock` / `kv.extend` with another token | `false`, nothing changes |
+| `kv.get`, `kv.ttl` | the token, the time left |
+| `kv.set_nx` | `false` |
+| `kv.set`, `kv.set_xx`, `kv.del`, `kv.expire` | error `55006` (`object_in_use`), nothing changes |
+| `kv.incr`, `kv.zadd`, `kv.rate_limit`, … | error `42809` (WRONGTYPE) |
+| eviction (cache full) | never evicted |
+| `kv.force_unlock(key)` (owner-only, like `kv.flush`) | removes it: break-glass for a stuck owner |
+| `kv.flush()` (owner-only) | removes it |
+
+Once its TTL has passed, a lock is a missing key for every operation. Any session can then take it, `kv.set` can write the key, and the sweeper reclaims it. The old owner gets `false` from `unlock` and `extend`; it can neither release nor extend the next owner's lock. `unlock`, `extend` and `force_unlock` on a key of another kind raise WRONGTYPE.
+
+Each call is one atomic step under the key's shard lock. The existence check, token comparison, TTL change and deletion happen in that one step, and the expiry check uses a clock reading taken after the lock is held. As a result, two sessions can never both hold a lock, even when they race with expiry, the sweeper or eviction.
+
+**Capacity:**
+- Locks share the key capacity (`pg_kv.max_entries`), but each shard keeps at most `pg_kv.lock_shard_percent` (default 50 %) of its entries for locks.
+- Ordinary writes therefore never fail because of locks; when a shard is full, they evict non-lock entries.
+- `kv.lock` fails with `54000` when the key's shard already holds its quota of live locks.
+
+**Reclamation of expired locks:** they still count against the quota until they are reclaimed. That happens in three places:
+- the `pg_kv sweeper` worker, every `pg_kv.sweep_interval_ms`;
+- any insert into a full shard;
+- `kv.lock` itself, which reclaims expired entries of its shard before it refuses with `54000`.
+
+So an expired lock never blocks a new one, even when the sweeper is not running. A lock cannot be made permanent: `kv.expire` refuses locks, and `kv.extend` needs a positive TTL.
+
+**Monitoring** (`kv.stats()`):
+
+| Column | Kind | Meaning |
+|---|---|---|
+| `locks` | gauge | lock entries, including expired ones not reclaimed yet |
+| `locks_fullest_shard` | gauge | locks in the shard closest to its quota |
+| `lock_capacity_per_shard` | constant | the per-shard quota |
+| `lock_rejections` | counter | `kv.lock` calls refused with `54000` |
+
+Alert when `locks_fullest_shard` approaches `lock_capacity_per_shard`. Keys hash evenly over shards, so keep live locks well below `lock_capacity_per_shard × pg_kv.shards`.
 
 What locks do **not** give you:
-- **No fencing tokens.** A lock holder that pauses (GC, network stall) past its TTL can still act on an external system after someone else acquired the lock. Make external writes idempotent or check a version there.
+- **No fencing tokens.** A lock holder that pauses (GC, network stall) past its TTL can still act on an external system after someone else acquired the lock. Make external writes idempotent, or check a version there.
 - **No durability or failover.** A restart, crash or failover empties the cache, so every lock is free immediately afterwards. Standbys have their own, independent cache.
 - **Not a consensus protocol.** It is a single-server lock, like Redis `SET NX PX` on one node.
+- **Unlike Redis,** `kv.set` and `kv.del` cannot break a lock. Use the token, wait for the TTL, or use the owner-only `kv.force_unlock`.
 
 ### Rate limiting (token bucket)
 
@@ -121,7 +161,7 @@ Ordering and ranges:
 
 A key holds a string, a token bucket or a sorted set:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
-- `kv.set`, `kv.set_xx` and `kv.del` work on any kind; locks are strings.
+- `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
 
 ### .NET / ASP.NET Core
@@ -192,6 +232,7 @@ Then, in either case:
 | `pg_kv.sweep_interval_ms` | 1000 | expiry sweep period |
 | `pg_kv.max_zset_members` | 100000 | total sorted-set members across all sets (0 disables sorted sets); `zadd` fails when the pool is full |
 | `pg_kv.max_member_bytes` | 64 | max sorted-set member size |
+| `pg_kv.lock_shard_percent` | 50 | share of each shard's capacity that locks may take (1–90); `kv.lock` fails with `54000` beyond it |
 
 ## Semantics: read this before using it
 
@@ -209,7 +250,12 @@ Then, in either case:
   GRANT USAGE ON SCHEMA kv TO app_role;
   ```
 
-- **Owner-only functions:** `kv.flush()` empties the whole cluster's cache and `kv.verify()` scans all of it. Both are revoked from `PUBLIC` and are callable by the extension owner only. Use `GRANT EXECUTE ON FUNCTION kv.flush() TO ...` to allow others.
+- **Owner-only functions:**
+  - `kv.flush()` empties the whole cluster's cache.
+  - `kv.verify()` scans all of it.
+  - `kv.force_unlock()` breaks any lock.
+
+  They are revoked from `PUBLIC` and callable by the extension owner only. Use `GRANT EXECUTE ON FUNCTION kv.flush() TO ...` to allow others.
 
 ## Error codes
 
@@ -217,8 +263,9 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, `kv.zadd` on a string |
-| `54000` | `program_limit_exceeded` | key, value, token or member larger than its limit; sorted-set member pool full; a shard full of locks has no room for a new key |
+| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, `kv.zadd` on a string, `kv.unlock` on a string |
+| `54000` | `program_limit_exceeded` | key, value, token or member larger than its limit; sorted-set member pool full; the key's shard is at its lock quota (`kv.lock`) |
+| `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |
 | `22003` | `numeric_value_out_of_range` | `kv.incr` overflow |
@@ -245,7 +292,7 @@ POST_STATUS=1 ./ci/local.sh    # also set a "local-ci" commit status on GitHub
 
 It writes the logs and a report to `ci/results/<time>-<commit>/`. The CPU quotas match a GitHub runner (`SERVER_CPUS=2 CLIENT_CPUS=2`) unless you override them.
 
-The suite has five parts:
+The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`), which `cargo pgrx test` runs in the Dockerfile's `pgrx-test` target (`./ci/pgrx-test.sh [majors]`). They pin down single-session semantics function by function: return values, SQLSTATEs, `kv.verify()` after mutations. They also cover on-demand reclamation of expired locks deterministically, on a server whose sweeper never runs. Concurrency, eviction under load and server configurations stay in the SQL and pgbench parts:
 
 - **Functional SQL tests** (`smoke.sql`, `rate_limit.sql`, `zset.sql`, `locks.sql`) for strings, TTL, eviction, conditional sets, locks, the token bucket, sorted sets and access control. Every error case asserts its SQLSTATE, not only the message. Sorted sets are also run through 30k random `zadd`/`zincrby`/`zrem` operations, and every member's score and rank is compared against a plain SQL table used as ground truth.
 - **Concurrent stress:** 32 clients mix string and sorted-set operations, including whole-set deletes and expiry. Afterwards `kv.verify()` checks every invariant:
@@ -257,7 +304,7 @@ The suite has five parts:
 - **Lock exclusivity:** 32 clients compete for 4 locks; while holding one, each bumps a holder counter that must read exactly 1, and tries foreign-token unlock and extend, which must fail.
 - **Tiny-limits server** (1024 keys, 200 sorted-set members) covers:
   - pool exhaustion, without leaving an empty set behind;
-  - shards full of locks: no lock is evicted, new keys fail with `54000`;
+  - the per-shard lock quota: no lock is evicted, `kv.lock` fails with `54000`, ordinary keys still fit, and expired locks are reclaimed to make room;
   - reuse of freed nodes;
   - eviction freeing sorted-set members;
   - the same stress run under constant eviction.

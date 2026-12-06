@@ -1,0 +1,240 @@
+// Included by lib.rs into `mod tests` (a #[pg_schema] module).
+// `#[pg_test]` tests, run by `cargo pgrx test` (Docker target `pgrx-test`,
+// see `ci/pgrx-test.sh`).
+//
+// They complement the SQL + pgbench suite in `test/`: these pin down single-
+// session semantics function by function (return values, SQLSTATEs,
+// `kv.verify()` after mutations); concurrency, eviction under load and server
+// configurations stay in `test/run.sh`.
+//
+// The cache is shared by the whole cluster and is not transactional, so the
+// per-test transaction rollback does not isolate tests: each test uses its own
+// key prefix, cleans up, and must not call `kv.flush()`. The tests run one at a
+// time (RUST_TEST_THREADS=1 in the Dockerfile): they share one cache, and the
+// capacity test below fills a shard. The test server has 1024 keys in 4 shards (256 per shard, lock
+// quota 128) and its sweeper never runs (see `pg_test` in lib.rs).
+
+use pgrx::prelude::*;
+
+fn one<T: pgrx::IntoDatum + pgrx::FromDatum>(sql: &str) -> Option<T> {
+    Spi::get_one::<T>(sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+fn yes(sql: &str) {
+    assert_eq!(one::<bool>(sql), Some(true), "expected true: {sql}");
+}
+
+fn no(sql: &str) {
+    assert_eq!(one::<bool>(sql), Some(false), "expected false: {sql}");
+}
+
+fn text(sql: &str) -> Option<String> {
+    one::<String>(sql)
+}
+
+/// Asserts that `stmt` raises the PL/pgSQL condition `condition` (a SQLSTATE
+/// name such as `object_in_use`), i.e. checks the SQLSTATE, not the message.
+fn raises(stmt: &str, condition: &str) {
+    Spi::run(&format!(
+        "DO $test$ BEGIN PERFORM {stmt}; RAISE EXCEPTION 'no error from: %', $q${stmt}$q$; \
+         EXCEPTION WHEN {condition} THEN NULL; END $test$"
+    ))
+    .unwrap_or_else(|e| panic!("{stmt} did not raise {condition}: {e}"));
+}
+
+fn verify() {
+    assert!(one::<i64>("SELECT kv.verify()").is_some_and(|n| n >= 0));
+}
+
+#[pg_test]
+fn set_nx_and_set_xx() {
+    no("SELECT kv.set_xx('t1:a', 'v')");
+    assert_eq!(text("SELECT kv.get('t1:a')"), None);
+    yes("SELECT kv.set_nx('t1:a', '1')");
+    no("SELECT kv.set_nx('t1:a', '2')");
+    assert_eq!(text("SELECT kv.get('t1:a')").as_deref(), Some("1"));
+    yes("SELECT kv.set_xx('t1:a', '3', interval '1 hour')");
+    assert_eq!(text("SELECT kv.get('t1:a')").as_deref(), Some("3"));
+    assert!(one::<i64>("SELECT kv.ttl('t1:a')").is_some_and(|t| t > 3_500_000));
+    yes("SELECT kv.set_xx('t1:a', '4')");
+    assert_eq!(one::<i64>("SELECT kv.ttl('t1:a')"), Some(-1));
+    // other kinds count as existing; set_xx replaces them by a string
+    Spi::run("SELECT kv.zadd('t1:z', 'm', 1)").unwrap();
+    no("SELECT kv.set_nx('t1:z', 'v')");
+    yes("SELECT kv.set_xx('t1:z', 'v')");
+    assert_eq!(text("SELECT kv.get('t1:z')").as_deref(), Some("v"));
+    raises("kv.set_nx('t1:b', 'v', interval '0 seconds')", "invalid_parameter_value");
+    raises("kv.set_nx('t1:b', repeat('v', 100000))", "program_limit_exceeded");
+    Spi::run("SELECT kv.del('t1:a'), kv.del('t1:z')").unwrap();
+    verify();
+}
+
+#[pg_test]
+fn set_nx_on_expired_key() {
+    Spi::run("SELECT kv.set('t2:a', 'old', interval '20 milliseconds'), pg_sleep(0.05)").unwrap();
+    no("SELECT kv.set_xx('t2:a', 'x')");
+    yes("SELECT kv.set_nx('t2:a', 'new')");
+    assert_eq!(text("SELECT kv.get('t2:a')").as_deref(), Some("new"));
+    Spi::run("SELECT kv.del('t2:a')").unwrap();
+    verify();
+}
+
+#[pg_test]
+fn lock_lifecycle() {
+    yes("SELECT kv.lock('t3:l', 'a', interval '1 hour')");
+    no("SELECT kv.lock('t3:l', 'b', interval '1 hour')");
+    no("SELECT kv.lock('t3:l', 'a', interval '1 hour')");
+    assert_eq!(text("SELECT kv.get('t3:l')").as_deref(), Some("a"));
+    no("SELECT kv.unlock('t3:l', 'b')");
+    no("SELECT kv.extend('t3:l', 'b', interval '2 hours')");
+    yes("SELECT kv.extend('t3:l', 'a', interval '2 hours')");
+    assert!(one::<i64>("SELECT kv.ttl('t3:l')").is_some_and(|t| t > 3_600_000));
+    yes("SELECT kv.unlock('t3:l', 'a')");
+    no("SELECT kv.unlock('t3:l', 'a')");
+    no("SELECT kv.extend('t3:l', 'a', interval '1 second')");
+    yes("SELECT kv.lock('t3:l', 'b', interval '1 hour')");
+    yes("SELECT kv.unlock('t3:l', 'b')");
+    verify();
+}
+
+#[pg_test]
+fn expired_lock_is_free_and_stale_owner_is_powerless() {
+    yes("SELECT kv.lock('t4:l', 'a', interval '20 milliseconds')");
+    Spi::run("SELECT pg_sleep(0.05)").unwrap();
+    no("SELECT kv.extend('t4:l', 'a', interval '1 hour')");
+    no("SELECT kv.unlock('t4:l', 'a')");
+    yes("SELECT kv.lock('t4:l', 'b', interval '1 hour')");
+    no("SELECT kv.unlock('t4:l', 'a')");
+    assert_eq!(text("SELECT kv.get('t4:l')").as_deref(), Some("b"));
+    yes("SELECT kv.unlock('t4:l', 'b')");
+    verify();
+}
+
+#[pg_test]
+fn ordinary_writes_cannot_touch_a_live_lock() {
+    yes("SELECT kv.lock('t5:l', 'a', interval '1 hour')");
+    raises("kv.set('t5:l', 'x')", "object_in_use");
+    raises("kv.set_xx('t5:l', 'x')", "object_in_use");
+    raises("kv.del('t5:l')", "object_in_use");
+    raises("kv.expire('t5:l', interval '1 second')", "object_in_use");
+    raises("kv.expire('t5:l', NULL)", "object_in_use");
+    raises("kv.incr('t5:l')", "wrong_object_type");
+    raises("kv.zadd('t5:l', 'm', 1)", "wrong_object_type");
+    raises("kv.rate_limit('t5:l', 10, interval '1 minute')", "wrong_object_type");
+    no("SELECT kv.set_nx('t5:l', 'x')");
+    // nothing above changed the lock
+    assert_eq!(text("SELECT kv.get('t5:l')").as_deref(), Some("a"));
+    assert!(one::<i64>("SELECT kv.ttl('t5:l')").is_some_and(|t| t > 3_500_000));
+    yes("SELECT kv.unlock('t5:l', 'a')");
+    verify();
+}
+
+#[pg_test]
+fn lock_functions_reject_other_kinds() {
+    Spi::run("SELECT kv.set('t6:s', 'a'), kv.zadd('t6:z', 'm', 1)").unwrap();
+    no("SELECT kv.lock('t6:s', 'a', interval '1 second')");
+    raises("kv.unlock('t6:s', 'a')", "wrong_object_type");
+    raises("kv.extend('t6:s', 'a', interval '1 second')", "wrong_object_type");
+    raises("kv.unlock('t6:z', 'a')", "wrong_object_type");
+    raises("kv.force_unlock('t6:s')", "wrong_object_type");
+    assert_eq!(text("SELECT kv.get('t6:s')").as_deref(), Some("a"));
+    Spi::run("SELECT kv.del('t6:s'), kv.del('t6:z')").unwrap();
+    verify();
+}
+
+#[pg_test]
+fn force_unlock_breaks_any_lock() {
+    yes("SELECT kv.lock('t7:l', 'a', interval '1 hour')");
+    yes("SELECT kv.force_unlock('t7:l')");
+    no("SELECT kv.force_unlock('t7:l')");
+    assert_eq!(text("SELECT kv.get('t7:l')"), None);
+    verify();
+}
+
+#[pg_test]
+fn lock_argument_validation() {
+    raises("kv.lock('t8:l', 'a', interval '0 seconds')", "invalid_parameter_value");
+    raises("kv.lock('t8:l', 'a', interval '-1 second')", "invalid_parameter_value");
+    raises("kv.lock('t8:l', '', interval '1 second')", "invalid_parameter_value");
+    raises("kv.unlock('t8:l', '')", "invalid_parameter_value");
+    raises("kv.extend('t8:l', '', interval '1 second')", "invalid_parameter_value");
+    raises("kv.extend('t8:l', 'a', interval '0 seconds')", "invalid_parameter_value");
+    raises("kv.lock(repeat('k', 100000), 'a', interval '1 second')", "program_limit_exceeded");
+    raises("kv.lock('t8:l', repeat('t', 100000), interval '1 second')", "program_limit_exceeded");
+    // STRICT: NULL in, NULL out, and no lock taken
+    assert_eq!(one::<bool>("SELECT kv.lock('t8:l', 'a', NULL)"), None);
+    assert_eq!(text("SELECT kv.get('t8:l')"), None);
+    no("SELECT kv.unlock(repeat('k', 100000), 'a')");
+}
+
+#[pg_test]
+fn lock_is_not_transactional() {
+    // The test runs inside a transaction that pgrx rolls back afterwards; a
+    // subtransaction rollback must not undo the lock either.
+    Spi::run(
+        "DO $$ BEGIN
+           BEGIN
+             PERFORM kv.lock('t9:l', 'a', interval '1 hour');
+             RAISE EXCEPTION 'roll back';
+           EXCEPTION WHEN raise_exception THEN NULL;
+           END;
+         END $$",
+    )
+    .unwrap();
+    yes("SELECT kv.unlock('t9:l', 'a')");
+}
+
+#[pg_test]
+fn stats_report_locks() {
+    yes("SELECT kv.lock('t10:l', 'a', interval '1 hour')");
+    assert!(one::<i64>("SELECT locks FROM kv.stats()").is_some_and(|n| n >= 1));
+    assert!(one::<i64>("SELECT lock_capacity_per_shard FROM kv.stats()").is_some_and(|n| n >= 1));
+    assert!(one::<i64>("SELECT locks_fullest_shard FROM kv.stats()").is_some_and(|n| n >= 1));
+    yes("SELECT kv.unlock('t10:l', 'a')");
+    verify();
+}
+
+#[pg_test]
+fn lock_quota_and_on_demand_reclamation() {
+    assert_eq!(one::<i64>("SELECT lock_capacity_per_shard FROM kv.stats()"), Some(128));
+    let rejections = one::<i64>("SELECT lock_rejections FROM kv.stats()").unwrap();
+    // Take locks until one shard reaches its quota (54000).
+    Spi::run(
+        "DO $$ DECLARE n int := 0; BEGIN
+           LOOP
+             BEGIN
+               IF NOT kv.lock('t11:' || n + 1, 't', interval '1 hour') THEN
+                 RAISE EXCEPTION 'fresh lock not acquired';
+               END IF;
+               n := n + 1;
+             EXCEPTION WHEN program_limit_exceeded THEN EXIT;
+             END;
+             EXIT WHEN n >= 600;
+           END LOOP;
+           PERFORM kv.set('t11:n', n::text);
+         END $$",
+    )
+    .unwrap();
+    let n: i64 = text("SELECT kv.get('t11:n')").unwrap().parse().unwrap();
+    Spi::run("SELECT kv.del('t11:n')").unwrap();
+    assert!((128..600).contains(&n), "{n} locks before the quota");
+    raises(&format!("kv.lock('t11:{}', 't', interval '1 hour')", n + 1), "program_limit_exceeded");
+    assert!(one::<i64>("SELECT lock_rejections FROM kv.stats()").unwrap() >= rejections + 2);
+    assert_eq!(one::<i64>("SELECT locks_fullest_shard FROM kv.stats()"), Some(128));
+    // Ordinary keys still fit in the shard at its lock quota.
+    Spi::run(&format!("SELECT kv.set('t11:{0}', 'v'), kv.del('t11:{0}')", n + 1)).unwrap();
+    // Let every lock expire through its owner. The sweeper is off, so only
+    // kv.lock's own purge can reclaim them.
+    yes(&format!("SELECT bool_and(kv.extend('t11:' || i, 't', interval '1 millisecond')) FROM generate_series(1, {n}) i"));
+    Spi::run("SELECT pg_sleep(0.02)").unwrap();
+    let (locks, expired) = (
+        one::<i64>("SELECT locks FROM kv.stats()").unwrap(),
+        one::<i64>("SELECT expired FROM kv.stats()").unwrap(),
+    );
+    assert!(locks >= n, "expired locks are counted until reclaimed: {locks} locks, n = {n}, expired counter {expired}");
+    // The same keys again: shards at their quota must purge expired locks.
+    yes(&format!("SELECT bool_and(kv.lock('t11:' || i, 'u', interval '1 hour')) FROM generate_series(1, {n}) i"));
+    assert_eq!(one::<i64>("SELECT locks_fullest_shard FROM kv.stats()"), Some(128));
+    yes(&format!("SELECT bool_and(kv.unlock('t11:' || i, 'u')) FROM generate_series(1, {n}) i"));
+    verify();
+}

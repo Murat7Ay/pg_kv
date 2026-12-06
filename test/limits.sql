@@ -49,61 +49,85 @@ BEGIN
   PERFORM kv.verify();
 END $$;
 
--- locks are never evicted: a shard full of live locks refuses new keys with
--- 54000 instead of handing a lock to a second owner
+-- locks are never evicted, and each shard holds at most
+-- pg_kv.lock_shard_percent (default 50 %) of its capacity in locks: kv.lock then
+-- fails with 54000, while ordinary keys still fit (by evicting non-locks)
 DO $$
 DECLARE
   acquired int := 0;
   refused boolean := false;
   ev0 bigint;
+  rej0 bigint;
+  quota bigint;
 BEGIN
   PERFORM kv.flush();
-  SELECT evictions INTO ev0 FROM kv.stats();
+  SELECT evictions, lock_rejections, lock_capacity_per_shard INTO ev0, rej0, quota FROM kv.stats();
+  ASSERT quota = 128, format('lock quota per shard %s, expected 50%% of 256', quota);
   FOR i IN 1..2000 LOOP
     BEGIN
       ASSERT kv.lock('L' || i, 'tok' || i, interval '1 hour'), 'fresh lock not acquired';
       acquired := i;
     EXCEPTION WHEN program_limit_exceeded THEN
-      IF SQLERRM NOT LIKE '%full of locks%' THEN RAISE; END IF;
+      IF SQLERRM NOT LIKE '%too many live locks%' THEN RAISE; END IF;
       refused := true;
       EXIT;
     END;
   END LOOP;
-  ASSERT refused, 'a shard full of locks must refuse new keys';
-  ASSERT acquired BETWEEN 256 AND 1024, format('%s locks before the first full shard', acquired);
-  ASSERT (SELECT evictions FROM kv.stats()) = ev0, 'no lock was evicted';
+  ASSERT refused, 'the lock quota must be enforced';
+  ASSERT acquired BETWEEN 128 AND 512, format('%s locks before the first full quota', acquired);
+  ASSERT (SELECT locks_fullest_shard FROM kv.stats()) = quota, 'one shard is at its quota';
+  ASSERT (SELECT lock_rejections FROM kv.stats()) = rej0 + 1, 'the refusal is counted';
+  -- ordinary keys still fit everywhere, evicting only non-locks
+  FOR i IN 1..5000 LOOP PERFORM kv.set('F' || i, 'v'); END LOOP;
+  PERFORM kv.set('L' || acquired + 1, 'v');
+  ASSERT kv.get('L' || acquired + 1) = 'v', 'kv.set in a shard at its lock quota';
+  ASSERT (SELECT evictions FROM kv.stats()) > ev0, 'non-locks were evicted';
   FOR i IN 1..acquired LOOP
     ASSERT kv.get('L' || i) = 'tok' || i, 'lock L' || i || ' was lost';
   END LOOP;
-  BEGIN
-    PERFORM kv.set('L' || acquired + 1, 'v');
-    RAISE EXCEPTION 'kv.set into a shard full of locks accepted';
-  EXCEPTION WHEN program_limit_exceeded THEN NULL;
-  END;
-  ASSERT kv.verify() = acquired, 'invariants with full shards of locks';
+  ASSERT (SELECT locks FROM kv.stats()) = acquired, 'lock count';
+  PERFORM kv.verify();
   FOR i IN 1..acquired LOOP
     ASSERT kv.unlock('L' || i, 'tok' || i), 'unlock L' || i;
   END LOOP;
+  ASSERT (SELECT locks FROM kv.stats()) = 0, 'no locks left';
+  PERFORM kv.del('L' || acquired + 1);
   ASSERT kv.lock('L' || acquired + 1, 'tok', interval '1 hour'), 'room again after unlocking';
   ASSERT kv.unlock('L' || acquired + 1, 'tok');
-  ASSERT kv.verify() = 0, 'invariants after releasing every lock';
+  PERFORM kv.verify();
 END $$;
 
--- expired locks are reclaimed to make room
+-- expired locks never keep holding the quota: the sweeper or, failing that,
+-- kv.lock itself reclaims them
 DO $$
+DECLARE
+  n int := 0;
 BEGIN
   PERFORM kv.flush();
   FOR i IN 1..2000 LOOP
     BEGIN
-      PERFORM kv.lock('E' || i, 't', interval '100 milliseconds');
-    EXCEPTION WHEN program_limit_exceeded THEN EXIT; -- a shard is full of live locks
+      PERFORM kv.lock('E' || i, 't', interval '1 hour');
+      n := i;
+    EXCEPTION WHEN program_limit_exceeded THEN EXIT;
     END;
   END LOOP;
+  -- shorten every lock through its owner, then wait for them to expire
+  FOR i IN 1..n LOOP ASSERT kv.extend('E' || i, 't', interval '1 millisecond'); END LOOP;
+  PERFORM kv.set('test:E-count', n::text);
 END $$;
-SELECT pg_sleep(0.3);
+SELECT pg_sleep(0.05);
 DO $$
+DECLARE
+  n int := kv.get('test:E-count')::int;
 BEGIN
-  FOR i IN 1..1500 LOOP PERFORM kv.set('after-expiry:' || i, 'v'); END LOOP;
+  -- the same keys again, so the full shards are full again
+  FOR i IN 1..n LOOP
+    ASSERT kv.lock('E' || i, 'u', interval '1 hour'), 'expired locks must make room for E' || i;
+  END LOOP;
+  ASSERT (SELECT locks_fullest_shard FROM kv.stats()) = 128, 'a shard is back at its quota';
+  FOR i IN 1..n LOOP ASSERT kv.unlock('E' || i, 'u'); END LOOP;
+  PERFORM kv.del('test:E-count');
+  ASSERT (SELECT locks FROM kv.stats()) = 0, 'every expired lock was reclaimed';
   PERFORM kv.verify();
 END $$;
 

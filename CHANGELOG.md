@@ -5,14 +5,16 @@
 ### Added
 
 - `kv.set_nx(key, value, ttl)` and `kv.set_xx(key, value, ttl)`: Redis `SET NX` / `SET XX`. They return whether the value was stored. `kv.set` is unchanged.
-- `kv.lock(key, token, ttl)`, `kv.unlock(key, token)`, `kv.extend(key, token, ttl)`: single-server locks with an owner token and a mandatory TTL. Unlock and extend act only for the matching token.
-- Lock entries are pinned: eviction never removes them. A shard full of live locks refuses new keys with `54000`.
-- `kv.verify()` also checks slot states, flags, kinds, value lengths and that pinned entries are strings with a TTL.
-- README: operational warnings at the top; lock semantics and limitations (no fencing, lost on restart and failover).
-
-### Changed
-
-- A new key can now fail with `54000` when its shard is full of locks. Before this release nothing could make an insert fail.
+- Locks: `kv.lock(key, token, ttl)`, `kv.unlock(key, token)`, `kv.extend(key, token, ttl)`. A lock is its own kind of key with an owner token and a mandatory TTL, and only the token holder can change it while it is live.
+- Lock protections:
+  - `kv.set`, `kv.set_xx`, `kv.del` and `kv.expire` on a live lock raise `55006`.
+  - Eviction never removes a lock.
+  - The owner-only `kv.force_unlock(key)` is the break-glass.
+- `pg_kv.lock_shard_percent` (default 50): each shard keeps at most this share of its capacity for locks. `kv.lock` fails with `54000` beyond it, so ordinary writes never fail because of locks. Expired locks are reclaimed on demand before a refusal.
+- `kv.stats()` gains `locks`, `locks_fullest_shard`, `lock_capacity_per_shard` and `lock_rejections`. They are appended after the existing columns.
+- `kv.verify()` also checks slot states, kinds, value sizes of fixed-size kinds, lock invariants (TTL and token present), per-shard lock counts and capacity limits.
+- `#[pg_test]` tests (`src/tests.rs`), run by `cargo pgrx test` in the new Dockerfile target `pgrx-test`, in CI and in `ci/local.sh`.
+- README: operational warnings at the top; exact lock semantics, capacity, monitoring and limitations (no fencing, lost on restart and failover).
 
 ## v0.1.0 (2026-10-19)
 

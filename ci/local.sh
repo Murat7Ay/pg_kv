@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Local stand-in for .github/workflows/ci.yml: builds the shared toolchain stage,
-# then builds and tests every PostgreSQL major with test/run.sh, and writes a
+# then builds and tests every PostgreSQL major with test/run.sh and the
+# #[pg_test] tests (Dockerfile target pgrx-test), and writes a
 # report to ci/results/<time>-<commit>/report.md.
 #
 #   ./ci/local.sh                 # PostgreSQL 15 16 17 18
@@ -39,10 +40,15 @@ for pg in $MAJORS; do
     RESULT[$pg]="build failed"
   else
     log "PostgreSQL $pg: test"
-    if PG_MAJOR=$pg ./test/run.sh >"$OUT/test-pg$pg.log" 2>&1; then
-      RESULT[$pg]=passed
-    else
+    if ! PG_MAJOR=$pg ./test/run.sh >"$OUT/test-pg$pg.log" 2>&1; then
       RESULT[$pg]="tests failed"
+    else
+      log "PostgreSQL $pg: pgrx tests"
+      if DOCKER_BUILDKIT=1 docker build --progress=plain --target pgrx-test --build-arg PG_MAJOR="$pg" .            >"$OUT/pgrx-test-pg$pg.log" 2>&1; then
+        RESULT[$pg]=passed
+      else
+        RESULT[$pg]="pgrx tests failed"
+      fi
     fi
   fi
   [ "${RESULT[$pg]}" = passed ] || failed=1
