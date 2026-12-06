@@ -35,6 +35,7 @@ step "functional: rate limiting"; psql_in "$PG" -q -f /test/rate_limit.sql | tai
 step "functional: sorted sets";   psql_in "$PG" -q -f /test/zset.sql 2>&1 | grep -E 'match the SQL|zset OK'
 step "functional: hashes";        psql_in "$PG" -q -f /test/hash.sql 2>&1 | grep -E 'match the SQL|hash OK'
 step "functional: sets";          psql_in "$PG" -q -f /test/set.sql 2>&1 | grep -E 'match the SQL|set OK'
+step "functional: bytea and jsonb";  psql_in "$PG" -q -f /test/typed.sql | grep "typed OK"
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
 step "stress: strings + locks + sorted sets + hashes + sets mixed (32 clients, 20 s), kv.verify() running concurrently"
@@ -50,7 +51,7 @@ step "stress: strings + locks + sorted sets + hashes + sets mixed (32 clients, 2
 VERIFIER=$!
 pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 | bench_summary
 wait "$VERIFIER"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 
@@ -107,7 +108,7 @@ run_server "$SMALL" postgres -c shared_preload_libraries=pg_kv -c pg_kv.max_entr
 psql_in "$SMALL" -q -f /test/limits.sql | tail -2 | head -1
 pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 | bench_summary
 psql_in "$SMALL" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'" \
                      -c "SELECT 'stats: ' || row(s.*)::text FROM kv.stats() s"
 

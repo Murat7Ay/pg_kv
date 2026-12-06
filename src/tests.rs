@@ -474,3 +474,28 @@ fn set_pool_reclamation_and_exhaustion() {
     Spi::run("SELECT kv.del('tw:k' || i) FROM generate_series(1, 4000) i").unwrap();
     assert_eq!(set_used(), base);
 }
+
+// ---------------------------------------------------------- bytea, jsonb
+
+#[pg_test]
+fn bytea_is_binary_safe_and_kinds_are_strict() {
+    Spi::run("SELECT kv.set_bytea('tb:a', '\\x00ff0001'::bytea)").unwrap();
+    assert_eq!(one::<Vec<u8>>("SELECT kv.get_bytea('tb:a')"), Some(vec![0, 255, 0, 1]));
+    raises("kv.get('tb:a')", "wrong_object_type");
+    Spi::run("SELECT kv.set('tb:s', 'x')").unwrap();
+    raises("kv.get_bytea('tb:s')", "wrong_object_type");
+    yes("SELECT kv.del('tb:a')");
+    yes("SELECT kv.del('tb:s')");
+    verify();
+}
+
+#[pg_test]
+fn jsonb_keeps_jsonb_semantics() {
+    Spi::run("SELECT kv.set_jsonb('tj:a', '{\"b\": 1, \"a\": 1.10, \"a\": 2.000}')").unwrap();
+    yes("SELECT kv.get_jsonb('tj:a') = '{\"a\": 2.000, \"b\": 1}'::jsonb");
+    assert_eq!(text("SELECT kv.get_jsonb('tj:a')::text").as_deref(), Some("{\"a\": 2.000, \"b\": 1}"));
+    raises("kv._set_jsonb_text('tj:bad', '{')", "invalid_text_representation");
+    raises("kv.get('tj:a')", "wrong_object_type");
+    yes("SELECT kv.del('tj:a')");
+    verify();
+}

@@ -30,7 +30,7 @@ use list::ListVal;
 use pool::Pool;
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_BYTES, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -308,6 +308,77 @@ fn spool(kv: &Kv) -> Pool {
     kv.spool
 }
 
+/// Stores `val` as a plain value of `kind` under `key` (see `kv.set`).
+fn set_value(key: &str, val: &[u8], kind: u32, ttl: Option<Interval>) {
+    let kv = kv();
+    let key = key.as_bytes();
+    kv.check_sizes(key, Some(val));
+    let ttl_us = ttl.as_ref().map(interval_to_micros);
+    let hash = kv.hash_key(key);
+    let shard = kv.shard_of(hash);
+    let result = {
+        let _g = kv.lock(shard, true);
+        let now = now();
+        let expire_at = ttl_us.map_or(0, |t| now.saturating_add(t));
+        unsafe { kv.upsert_value(shard, hash, key, val, kind, expire_at, now) }
+    };
+    result.unwrap_or_else(|e| e.raise());
+    unsafe { (*kv.hdr).sets.fetch_add(1, Relaxed) };
+}
+
+/// Reads the plain value of `kind` under `key`: None when missing or expired,
+/// WRONGTYPE for another kind. Counts a hit or a miss.
+fn get_value(key: &str, kind: u32) -> Option<Vec<u8>> {
+    let kv = kv();
+    let key = key.as_bytes();
+    let hash = kv.hash_key(key);
+    let shard = kv.shard_of(hash);
+    let result: Result<Option<Vec<u8>>, KvError> = if key.len() > kv.g.key_max {
+        Ok(None)
+    } else {
+        let _g = kv.lock(shard, false);
+        let now = now();
+        unsafe {
+            match kv.find(shard, hash, key) {
+                Some(i) if !is_expired(kv.slot(shard, i), now) => {
+                    let s = kv.slot(shard, i);
+                    if (*s).kind != kind {
+                        Err(KvError::WrongType)
+                    } else {
+                        (*s).last_access.store(now, Relaxed);
+                        Ok(Some(kv.val_of(s).to_vec()))
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
+    };
+    let value = result.unwrap_or_else(|e| e.raise());
+    let counter = unsafe { if value.is_some() { &(*kv.hdr).hits } else { &(*kv.hdr).misses } };
+    counter.fetch_add(1, Relaxed);
+    value
+}
+
+/// Parses `text` as jsonb and returns its canonical text (`jsonb_out`), the
+/// form `kv.set_jsonb` stores. Raises 22P02 for invalid JSON. Holds no lock.
+fn canonical_jsonb(text: &str) -> String {
+    let c = std::ffi::CString::new(text).unwrap_or_else(|_| {
+        raise(ERRCODE_UNTRANSLATABLE_CHARACTER, "pg_kv: jsonb text must not contain a NUL byte", None)
+    });
+    unsafe {
+        let datum = pg_sys::OidInputFunctionCall(
+            pg_sys::Oid::from(pg_sys::F_JSONB_IN),
+            c.as_ptr().cast_mut(),
+            pg_sys::JSONBOID,
+            -1,
+        );
+        let out = pg_sys::OidOutputFunctionCall(pg_sys::Oid::from(pg_sys::F_JSONB_OUT), datum);
+        let s = CStr::from_ptr(out).to_string_lossy().into_owned();
+        pg_sys::pfree(out.cast());
+        s
+    }
+}
+
 fn rate_limit_core(key: &str, capacity: i32, per: Interval, cost: i32) -> bucket::RateLimit {
     if capacity < 1 {
         raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: capacity must be at least 1", None);
@@ -432,6 +503,9 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
             KIND_HASH | KIND_SET => Some(std::mem::size_of::<ListVal>()),
             _ => None,
         };
+        if (*s).kind == KIND_JSON && std::str::from_utf8(kv.val_of(s)).is_err() {
+            return Some(format!("slot {i} holds jsonb text that is not UTF-8"));
+        }
         if fixed_size.is_some_and(|n| n != (*s).val_len as usize) {
             return Some(format!("slot {i} holds a value of the wrong size for its kind"));
         }
@@ -1051,6 +1125,58 @@ mod kv {
     fn scard(key: &str) -> i64 {
         list_read(key, KIND_SET, spool, |_, sv| Ok(sv.count as i64)).unwrap_or(0)
     }
+
+    // ---------------------------------------------------------- bytea, jsonb
+
+    /// Stores binary data under `key` (any bytes, NUL included), replacing any
+    /// previous value and TTL, like `kv.set`. Read it back with `kv.get_bytea`.
+    #[pg_extern]
+    fn set_bytea(key: &str, value: &[u8], ttl: default!(Option<Interval>, "NULL")) {
+        set_value(key, value, KIND_BYTES, ttl);
+    }
+
+    /// The bytes stored by `kv.set_bytea`, unchanged, or NULL when the key is
+    /// missing or expired. WRONGTYPE for keys of any other kind.
+    #[pg_extern]
+    fn get_bytea(key: &str) -> Option<Vec<u8>> {
+        get_value(key, KIND_BYTES)
+    }
+
+    /// Internal: `kv.set_jsonb` passes its value here as text. The text is
+    /// parsed as jsonb and stored in canonical form, so this cannot store
+    /// invalid JSON even when called directly.
+    #[pg_extern]
+    fn _set_jsonb_text(key: &str, value: &str, ttl: default!(Option<Interval>, "NULL")) {
+        let canonical = canonical_jsonb(value);
+        set_value(key, canonical.as_bytes(), KIND_JSON, ttl);
+    }
+
+    /// Internal: the canonical jsonb text stored by `kv.set_jsonb`.
+    #[pg_extern]
+    fn _get_jsonb_text(key: &str) -> Option<String> {
+        get_value(key, KIND_JSON)
+            .map(|v| String::from_utf8(v).unwrap_or_else(|_| KvError::BadEncoding.raise()))
+    }
+
+    extension_sql!(
+        r#"
+-- jsonb values keep PostgreSQL's jsonb semantics: the value is stored as its
+-- canonical jsonb text and parsed again on read, so key order, duplicate keys
+-- and numeric precision behave exactly as for a jsonb column.
+CREATE FUNCTION kv.set_jsonb(key text, value jsonb, ttl interval DEFAULT NULL) RETURNS void
+  LANGUAGE sql VOLATILE PARALLEL UNSAFE
+  BEGIN ATOMIC SELECT kv._set_jsonb_text(key, value::text, ttl); END;
+COMMENT ON FUNCTION kv.set_jsonb(text, jsonb, interval) IS
+  'Stores a jsonb value under key, replacing any previous value and TTL, like kv.set.';
+CREATE FUNCTION kv.get_jsonb(key text) RETURNS jsonb
+  LANGUAGE sql VOLATILE PARALLEL UNSAFE
+  BEGIN ATOMIC SELECT kv._get_jsonb_text(key)::jsonb; END;
+COMMENT ON FUNCTION kv.get_jsonb(text) IS
+  'The jsonb value stored by kv.set_jsonb, or NULL when the key is missing or expired.';
+"#,
+        name = "jsonb_wrappers",
+        requires = [_set_jsonb_text, _get_jsonb_text],
+    );
 
     // ----------------------------------------------------------- maintenance
 

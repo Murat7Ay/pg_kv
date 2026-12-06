@@ -41,7 +41,12 @@ pub const KIND_LOCK: u32 = 3;
 pub const KIND_HASH: u32 = 4;
 /// A set: unique members in the set element pool (`set.rs`).
 pub const KIND_SET: u32 = 5;
-pub const KIND_MAX: u32 = KIND_SET;
+/// Binary data from `kv.set_bytea`: any bytes, returned unchanged.
+pub const KIND_BYTES: u32 = 6;
+/// A jsonb value from `kv.set_jsonb`, stored as its canonical text
+/// (`jsonb_out`) and parsed again by `kv.get_jsonb`.
+pub const KIND_JSON: u32 = 7;
+pub const KIND_MAX: u32 = KIND_JSON;
 
 #[repr(C)]
 pub struct Header {
@@ -791,6 +796,22 @@ impl Kv {
         expire_at: i64,
         now: i64,
     ) -> Result<u32, KvError> {
+        self.upsert_value(shard, hash, key, val, KIND_STRING, expire_at, now)
+    }
+
+    /// Stores a plain value of `kind` (string, bytes, json), replacing a value
+    /// of any kind and its TTL, except a live lock.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn upsert_value(
+        &self,
+        shard: u32,
+        hash: u64,
+        key: &[u8],
+        val: &[u8],
+        kind: u32,
+        expire_at: i64,
+        now: i64,
+    ) -> Result<u32, KvError> {
         match self.find(shard, hash, key) {
             Some(i) => {
                 let s = self.slot(shard, i);
@@ -799,11 +820,12 @@ impl Kv {
                 }
                 self.release_value(shard, s);
                 self.write_val(s, val);
+                (*s).kind = kind;
                 self.set_expiry(shard, s, expire_at);
                 (*s).last_access.store(now, Relaxed);
                 Ok(i)
             }
-            None => self.insert_new(shard, hash, key, val, KIND_STRING, expire_at, now),
+            None => self.insert_new(shard, hash, key, val, kind, expire_at, now),
         }
     }
 

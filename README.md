@@ -188,9 +188,24 @@ SELECT kv.srem('online', 'user:42');             -- an emptied set is deleted, a
 
 Members come from one pool shared by every set, `pg_kv.max_set_members` members (default 100 000), each at most `pg_kv.max_set_member_bytes` (64) bytes. When the pool is full, `kv.sadd` of a new member fails with `54000` (`the set member pool is full`); nothing is evicted to make room. A set key is a key like any other: it counts against `pg_kv.max_entries`, can expire and be evicted, and its members go back to the pool.
 
+### Binary and JSON values
+
+```sql
+SELECT kv.set_bytea('img:1', '504e47'::bytea, interval '1 hour');
+SELECT kv.get_bytea('img:1');                    -- the same bytes, NUL bytes included
+SELECT kv.set_jsonb('cfg', '{"retries": 3, "hosts": ["a", "b"]}');
+SELECT kv.get_jsonb('cfg') ->> 'retries';        -- '3': jsonb operators work on the result
+```
+
+- `kv.set_bytea` / `kv.get_bytea` store any bytes unchanged.
+- `kv.set_jsonb` / `kv.get_jsonb` keep jsonb semantics. The value is stored as its canonical jsonb text and parsed again on read, so key order, duplicate keys (last wins) and numeric precision are exactly those of a jsonb column. JSON `null` comes back as `'null'::jsonb`, a missing key as SQL `NULL`.
+- Both take an optional TTL and replace any previous value, like `kv.set`. The value (for jsonb, its canonical text) must fit `pg_kv.max_value_bytes`.
+- Kinds are strict: `kv.get` on a bytea or jsonb key, or `kv.get_bytea` on a text key, fails with `WRONGTYPE`. `kv.set`, `kv.del`, `kv.expire` and `kv.ttl` work on them like on any key.
+- `kv._set_jsonb_text` and `kv._get_jsonb_text` are internal helpers of `kv.set_jsonb` / `kv.get_jsonb`. They validate their input, but are not part of the API.
+
 ### Value kinds
 
-A key holds a string, a token bucket, a sorted set, a hash, a set or a lock:
+A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set or a lock:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
 - `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
@@ -308,7 +323,7 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set or hash, `kv.zadd`, `kv.hset` or `kv.sadd` on a string, `kv.unlock` on a string |
+| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, hash, bytea or jsonb key, `kv.zadd`, `kv.hset` or `kv.sadd` on a string, `kv.unlock` on a string |
 | `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; the key's shard is at its lock quota (`kv.lock`) |
 | `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
