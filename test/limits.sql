@@ -1,6 +1,6 @@
 -- Edge cases that need tiny limits. Run against a server started with
 --   pg_kv.max_entries=1024 pg_kv.shards=4 pg_kv.max_zset_members=200 pg_kv.max_member_bytes=16
---   pg_kv.max_hash_fields=100
+--   pg_kv.max_hash_fields=100 pg_kv.max_set_members=100
 \set ON_ERROR_STOP on
 \pset footer off
 CREATE EXTENSION IF NOT EXISTS pg_kv;
@@ -55,6 +55,33 @@ BEGIN
   ASSERT kv.verify() = 4, 'invariants after hash pool exhaustion';
   PERFORM kv.flush();
   ASSERT (SELECT hash_fields FROM kv.stats()) = 0, 'flush frees every field';
+END $$;
+
+-- set member pool exhaustion: a clear error, nothing evicted, nothing left behind
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  FOR i IN 1..100 LOOP PERFORM kv.sadd('sfull:' || (i % 3), 'm' || i); END LOOP;
+  ASSERT (SELECT set_members = set_capacity FROM kv.stats()), 'the pool is full';
+  BEGIN
+    PERFORM kv.sadd('sfull:0', 'one-more');
+    RAISE EXCEPTION 'set pool overflow accepted';
+  EXCEPTION WHEN program_limit_exceeded THEN
+    IF SQLERRM NOT LIKE '%set member pool is full%' THEN RAISE; END IF;
+  END;
+  BEGIN
+    PERFORM kv.sadd('snew', 'm');
+    RAISE EXCEPTION 'set pool overflow accepted for a new set';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL;
+  END;
+  ASSERT kv.ttl('snew') = -2, 'a failed sadd does not leave an empty set behind';
+  ASSERT kv.scard('sfull:0') + kv.scard('sfull:1') + kv.scard('sfull:2') = 100, 'no member was lost or evicted';
+  ASSERT NOT kv.sadd('sfull:1', 'm1'), 'an existing member needs no node';
+  ASSERT kv.srem('sfull:1', 'm1');
+  ASSERT kv.sadd('snew', 'm'), 'a freed node is reused';
+  ASSERT kv.verify() = 4, 'invariants after set pool exhaustion';
+  PERFORM kv.flush();
+  ASSERT (SELECT set_members FROM kv.stats()) = 0, 'flush frees every member';
 END $$;
 
 -- flush and eviction free sorted-set members

@@ -39,7 +39,9 @@ pub const KIND_ZSET: u32 = 2;
 pub const KIND_LOCK: u32 = 3;
 /// A hash: field -> value pairs in the hash element pool (`hash.rs`).
 pub const KIND_HASH: u32 = 4;
-pub const KIND_MAX: u32 = KIND_HASH;
+/// A set: unique members in the set element pool (`set.rs`).
+pub const KIND_SET: u32 = 5;
+pub const KIND_MAX: u32 = KIND_SET;
 
 #[repr(C)]
 pub struct Header {
@@ -105,6 +107,8 @@ pub struct Geometry {
     pub zpool: PoolGeom,
     /// Hash element pool (`pg_kv.max_hash_fields` nodes; 0 disables hashes).
     pub hpool: PoolGeom,
+    /// Set element pool (`pg_kv.max_set_members` nodes; 0 disables sets).
+    pub spool: PoolGeom,
     pub total: usize,
 }
 
@@ -120,6 +124,8 @@ pub struct Limits {
     pub hash_fields: i32,
     pub hash_field_max: i32,
     pub hash_value_max: i32,
+    pub set_members: i32,
+    pub set_member_max: i32,
 }
 
 impl Geometry {
@@ -151,7 +157,14 @@ impl Geometry {
             l.hash_field_max as usize,
             l.hash_value_max as usize,
         );
-        let total = hpool.end;
+        let spool = PoolGeom::new(
+            hpool.end,
+            l.set_members.max(0) as u32,
+            size_of::<LNode>(),
+            l.set_member_max as usize,
+            0,
+        );
+        let total = spool.end;
         Geometry {
             nshards,
             slots_per_shard,
@@ -164,12 +177,18 @@ impl Geometry {
             slots_off,
             zpool,
             hpool,
+            spool,
             total,
         }
     }
 
     /// LWLocks in the tranche: one per shard, then one per element pool.
     pub fn nlocks(&self) -> u32 {
+        self.nshards + 3
+    }
+
+    /// Tranche index of the set pool's lock.
+    pub fn spool_lock(&self) -> u32 {
         self.nshards + 2
     }
 
@@ -232,6 +251,7 @@ pub fn raise(code: PgSqlErrorCode, message: impl Into<String>, hint: Option<&str
 pub enum PoolKind {
     Zset,
     Hash,
+    Set,
 }
 
 /// Errors detected while a lock is held; raised only after the locks are released.
@@ -274,6 +294,11 @@ impl KvError {
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 "pg_kv: the hash field pool is full",
                 Some("Raise pg_kv.max_hash_fields (requires a restart) or remove fields."),
+            ),
+            KvError::PoolFull(PoolKind::Set) => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                "pg_kv: the set member pool is full",
+                Some("Raise pg_kv.max_set_members (requires a restart) or remove members."),
             ),
             KvError::NotANumber => {
                 raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: resulting score is not a number", None)
@@ -331,6 +356,8 @@ pub struct Kv {
     pub zpool: Pool,
     /// Hash element pool.
     pub hpool: Pool,
+    /// Set element pool.
+    pub spool: Pool,
     pub(crate) locks: *mut pg_sys::LWLockPadded,
 }
 
@@ -345,6 +372,7 @@ impl Kv {
             slots: base.add(g.slots_off),
             zpool: Pool::attach(g.zpool, base, g.zpool_lock()),
             hpool: Pool::attach(g.hpool, base, g.hpool_lock()),
+            spool: Pool::attach(g.spool, base, g.spool_lock()),
             locks,
         };
         if fresh {
@@ -363,6 +391,7 @@ impl Kv {
             ];
             kv.zpool.init();
             kv.hpool.init();
+            kv.spool.init();
         }
         kv.seed = (*kv.hdr).hash_seed;
         kv
@@ -414,6 +443,10 @@ impl Kv {
 
     pub fn hash_lock(&self, exclusive: bool) -> LockGuard {
         self.lock_n(self.hpool.lock, exclusive)
+    }
+
+    pub fn set_lock(&self, exclusive: bool) -> LockGuard {
+        self.lock_n(self.spool.lock, exclusive)
     }
 
     pub fn check_sizes(&self, key: &[u8], val: Option<&[u8]>) {
@@ -516,6 +549,12 @@ impl Kv {
                 let _h = self.hash_lock(true);
                 let mut lv: ListVal = self.read_val_as(s);
                 list::clear(&self.hpool, &mut lv);
+                self.write_val_as(s, lv);
+            }
+            KIND_SET => {
+                let _s = self.set_lock(true);
+                let mut lv: ListVal = self.read_val_as(s);
+                list::clear(&self.spool, &mut lv);
                 self.write_val_as(s, lv);
             }
             KIND_LOCK => (*self.shard(shard)).locks -= 1,

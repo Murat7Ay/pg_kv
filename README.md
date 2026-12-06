@@ -176,9 +176,21 @@ Capacity and errors:
 - Oversized field names or values fail with `54000`. `kv.hincrby` on a value that is not an integer fails with `22P02`, and on overflow with `22003`, like `kv.incr`.
 - A hash key is a key like any other: it counts against `pg_kv.max_entries`, it can be evicted (its fields go back to the pool), and `kv.del`, `kv.set` and expiry free its fields.
 
+### Sets
+
+```sql
+SELECT kv.sadd('online', 'user:42');             -- true if the member is new
+SELECT kv.sismember('online', 'user:42');        -- true
+SELECT kv.scard('online');                       -- 1
+SELECT * FROM kv.smembers('online');             -- members in insertion order
+SELECT kv.srem('online', 'user:42');             -- an emptied set is deleted, as in Redis
+```
+
+Members come from one pool shared by every set, `pg_kv.max_set_members` members (default 100 000), each at most `pg_kv.max_set_member_bytes` (64) bytes. When the pool is full, `kv.sadd` of a new member fails with `54000` (`the set member pool is full`); nothing is evicted to make room. A set key is a key like any other: it counts against `pg_kv.max_entries`, can expire and be evicted, and its members go back to the pool.
+
 ### Value kinds
 
-A key holds a string, a token bucket, a sorted set, a hash or a lock:
+A key holds a string, a token bucket, a sorted set, a hash, a set or a lock:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
 - `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
@@ -209,8 +221,9 @@ builder.Services.AddRateLimiter(o => o
   - Keys: `max_entries × 4/3 × (max_key_bytes + max_value_bytes + 40 B)`. The 4/3 is the hash table's headroom, since shards stay at most 75 % full. With the defaults that is about 60 MB.
   - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B + 4/3 × 4 B)`, about 12 MB with the defaults.
   - Hash field pool: `max_hash_fields × (max_hash_field_bytes + max_hash_value_bytes + 32 B + 4/3 × 4 B)`, about 18 MB with the defaults.
+  - Set member pool: `max_set_members × (max_set_member_bytes + 32 B + 4/3 × 4 B)`, about 10 MB with the defaults.
   - Each pool is preallocated whole at server start and never grows. Setting a pool's size GUC to 0 disables that type and gives back its memory, but like every pg_kv setting it takes effect only after a restart.
-  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 89 MB. Besides the segment, pg_kv takes `pg_kv.shards + 2` LWLocks (128 B each) from PostgreSQL's lock array.
+  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 2` LWLocks (128 B each) from PostgreSQL's lock array.
 - **Sharding:** the key table is split into `pg_kv.shards` shards (default 64), each with its own LWLock. Reads take a shared lock and writes an exclusive one, on that shard only.
 - **Hash table per shard:** open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each shard stays at most about 75% full.
 - **Hashing:** keys and sorted-set members are hashed with SipHash-1-3, keyed with a random seed drawn at server start. Clients cannot precompute keys that collide into one shard or probe run (hash flooding).
@@ -262,6 +275,8 @@ Then, in either case:
 | `pg_kv.max_hash_fields` | 50000 | total hash fields across all hashes (0 disables hashes); adding a field fails with `54000` when the pool is full |
 | `pg_kv.max_hash_field_bytes` | 64 | max hash field name size (1–65535) |
 | `pg_kv.max_hash_value_bytes` | 256 | max hash field value size (32–65535) |
+| `pg_kv.max_set_members` | 100000 | total set members across all sets (0 disables sets); `kv.sadd` of a new member fails with `54000` when the pool is full |
+| `pg_kv.max_set_member_bytes` | 64 | max set member size (1–65535) |
 | `pg_kv.lock_shard_percent` | 50 | share of each shard's capacity that locks may take (1–90); `kv.lock` fails with `54000` beyond it |
 
 ## Semantics: read this before using it
@@ -293,8 +308,8 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 
 | SQLSTATE | Condition | When |
 |---|---|---|
-| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set or hash, `kv.zadd` or `kv.hset` on a string, `kv.unlock` on a string |
-| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member pool or hash field pool full; the key's shard is at its lock quota (`kv.lock`) |
+| `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set or hash, `kv.zadd`, `kv.hset` or `kv.sadd` on a string, `kv.unlock` on a string |
+| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; the key's shard is at its lock quota (`kv.lock`) |
 | `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |

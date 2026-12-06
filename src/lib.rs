@@ -13,6 +13,7 @@ mod hash;
 mod list;
 mod lock;
 mod pool;
+mod set;
 mod store;
 mod zset;
 
@@ -29,7 +30,7 @@ use list::ListVal;
 use pool::Pool;
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_MAX, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -47,6 +48,8 @@ static LOCK_SHARD_PERCENT: GucSetting<i32> = GucSetting::<i32>::new(50);
 static MAX_HASH_FIELDS: GucSetting<i32> = GucSetting::<i32>::new(50_000);
 static MAX_HASH_FIELD_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 static MAX_HASH_VALUE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(256);
+static MAX_SET_MEMBERS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
+static MAX_SET_MEMBER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -64,6 +67,8 @@ fn geometry() -> Geometry {
         hash_fields: MAX_HASH_FIELDS.get(),
         hash_field_max: MAX_HASH_FIELD_BYTES.get(),
         hash_value_max: MAX_HASH_VALUE_BYTES.get(),
+        set_members: MAX_SET_MEMBERS.get(),
+        set_member_max: MAX_SET_MEMBER_BYTES.get(),
     })
 }
 
@@ -299,6 +304,10 @@ fn hpool(kv: &Kv) -> Pool {
     kv.hpool
 }
 
+fn spool(kv: &Kv) -> Pool {
+    kv.spool
+}
+
 fn rate_limit_core(key: &str, capacity: i32, per: Interval, cost: i32) -> bucket::RateLimit {
     if capacity < 1 {
         raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: capacity must be at least 1", None);
@@ -376,6 +385,7 @@ struct Accounting {
     live: i64,
     zset_elements: u64,
     hash_elements: u64,
+    set_elements: u64,
     /// (kind, container id): ids are unique per element pool, not across pools.
     owners: std::collections::HashSet<(u32, u64)>,
     duplicate_owner: bool,
@@ -419,7 +429,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
         let fixed_size = match (*s).kind {
             KIND_BUCKET => Some(bucket::VAL_SIZE),
             KIND_ZSET => Some(std::mem::size_of::<ZsetVal>()),
-            KIND_HASH => Some(std::mem::size_of::<ListVal>()),
+            KIND_HASH | KIND_SET => Some(std::mem::size_of::<ListVal>()),
             _ => None,
         };
         if fixed_size.is_some_and(|n| n != (*s).val_len as usize) {
@@ -457,6 +467,18 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
             }
             acc.hash_elements += hv.count as u64;
             acc.owner(KIND_HASH, hv.owner);
+        }
+        if (*s).kind == KIND_SET {
+            let sv: ListVal = kv.read_val_as(s);
+            let _s = kv.set_lock(false);
+            if let Err(e) = kv.set_check(&sv) {
+                return Some(format!("set in slot {i}: {e}"));
+            }
+            if sv.count == 0 {
+                return Some(format!("set in slot {i} is empty"));
+            }
+            acc.set_elements += sv.count as u64;
+            acc.owner(KIND_SET, sv.owner);
         }
     }
     let sh = kv.shard(shard);
@@ -988,6 +1010,48 @@ mod kv {
             .unwrap_or(false)
     }
 
+    // -------------------------------------------------------------------- sets
+
+    /// Adds `member` to the set `key`, creating the set if needed. Returns true
+    /// if the member is new.
+    #[pg_extern]
+    fn sadd(key: &str, member: &str) -> bool {
+        let kv = super::kv();
+        kv.check_set_member(member.as_bytes());
+        let added = list_write(key, KIND_SET, true, spool, |kv, sv| unsafe { kv.set_add(sv, member.as_bytes()) })
+            .unwrap_or(false);
+        unsafe { (*kv.hdr).sets.fetch_add(1, Relaxed) };
+        added
+    }
+
+    /// Removes `member`; an emptied set is deleted, as in Redis. Returns
+    /// whether the member was there.
+    #[pg_extern]
+    fn srem(key: &str, member: &str) -> bool {
+        list_write(key, KIND_SET, false, spool, |kv, sv| unsafe { Ok(kv.set_remove(sv, member.as_bytes())) })
+            .unwrap_or(false)
+    }
+
+    /// Whether `member` is in the set `key`.
+    #[pg_extern]
+    fn sismember(key: &str, member: &str) -> bool {
+        list_read(key, KIND_SET, spool, |kv, sv| unsafe { Ok(kv.set_contains(sv, member.as_bytes())) })
+            .unwrap_or(false)
+    }
+
+    /// All members, in the order they were added.
+    #[pg_extern]
+    fn smembers(key: &str) -> SetOfIterator<'static, String> {
+        let rows = list_read(key, KIND_SET, spool, |kv, sv| unsafe { kv.set_members(sv) }).unwrap_or_default();
+        SetOfIterator::new(rows)
+    }
+
+    /// Number of members (0 when the key does not exist).
+    #[pg_extern]
+    fn scard(key: &str) -> i64 {
+        list_read(key, KIND_SET, spool, |_, sv| Ok(sv.count as i64)).unwrap_or(0)
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -1062,6 +1126,7 @@ $$;
             let pools = [
                 ("sorted-set", kv.zpool, acc.zset_elements),
                 ("hash", kv.hpool, acc.hash_elements),
+                ("set", kv.spool, acc.set_elements),
             ];
             for (name, pool, held) in pools {
                 if problem.is_some() {
@@ -1115,6 +1180,8 @@ $$;
             name!(lock_rejections, i64),
             name!(hash_fields, i64),
             name!(hash_capacity, i64),
+            name!(set_members, i64),
+            name!(set_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -1134,6 +1201,10 @@ $$;
             let _h = kv.hash_lock(false);
             (unsafe { kv.hpool.used() }) as i64
         };
+        let set_members = {
+            let _s = kv.set_lock(false);
+            (unsafe { kv.spool.used() }) as i64
+        };
         let h = unsafe { &*kv.hdr };
         TableIterator::once((
             entries,
@@ -1152,6 +1223,8 @@ $$;
             h.lock_rejections.load(Relaxed) as i64,
             hash_fields,
             kv.g.hpool.nodes as i64,
+            set_members,
+            kv.g.spool.nodes as i64,
         ))
     }
 }
@@ -1322,6 +1395,22 @@ pub extern "C-unwind" fn _PG_init() {
         65535,
     );
     define_int(
+        c"pg_kv.max_set_members",
+        c"Total set members across all sets (0 disables sets).",
+        c"Members come from one shared pool sized at server start; sadd fails with 54000 when it is full.",
+        &MAX_SET_MEMBERS,
+        0,
+        i32::MAX / 4,
+    );
+    define_int(
+        c"pg_kv.max_set_member_bytes",
+        c"Maximum set member size in bytes.",
+        c"Every set pool node reserves this many bytes for the member.",
+        &MAX_SET_MEMBER_BYTES,
+        1,
+        65535,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -1364,6 +1453,7 @@ pub mod pg_test {
             "pg_kv.shards=4",
             "pg_kv.max_zset_members=512",
             "pg_kv.max_hash_fields=256",
+            "pg_kv.max_set_members=256",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }

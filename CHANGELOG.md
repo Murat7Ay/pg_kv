@@ -5,7 +5,8 @@
 ### Added
 
 - Hashes: `kv.hset`, `kv.hget`, `kv.hdel`, `kv.hgetall`, `kv.hincrby`, `kv.hlen`, `kv.hexists`. Fields come from a preallocated pool, `pg_kv.max_hash_fields` (default 50 000), with names up to `pg_kv.max_hash_field_bytes` (64) and values up to `pg_kv.max_hash_value_bytes` (256). A full pool fails with `54000` and never evicts. With the defaults, shared memory grows by about 18 MB.
-- `kv.stats()` gains `hash_fields` and `hash_capacity`, appended after the existing columns.
+- Sets: `kv.sadd`, `kv.srem`, `kv.sismember`, `kv.smembers`, `kv.scard`. Members come from a preallocated pool, `pg_kv.max_set_members` (default 100 000) of up to `pg_kv.max_set_member_bytes` (64). A full pool fails with `54000` and never evicts. With the defaults, shared memory grows by about 10 MB.
+- `kv.stats()` gains `hash_fields`, `hash_capacity`, `set_members` and `set_capacity`, appended after the existing columns.
 
 - `kv.set_nx(key, value, ttl)` and `kv.set_xx(key, value, ttl)`: Redis `SET NX` / `SET XX`. They return whether the value was stored. `kv.set` is unchanged.
 - Locks: `kv.lock(key, token, ttl)`, `kv.unlock(key, token)`, `kv.extend(key, token, ttl)`. A lock is its own kind of key with an owner token and a mandatory TTL, and only the token holder can change it while it is live.

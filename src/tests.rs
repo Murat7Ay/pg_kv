@@ -414,3 +414,63 @@ fn hash_pool_reclamation_and_exhaustion() {
     Spi::run("SELECT kv.del('tv:s' || i) FROM generate_series(1, 4000) i").unwrap();
     assert_eq!(hash_used(), base);
 }
+
+// -------------------------------------------------------------------- sets
+
+fn set_used() -> i64 {
+    one::<i64>("SELECT set_members FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn set_basics_and_errors() {
+    yes("SELECT kv.sadd('ts:a', 'x')");
+    no("SELECT kv.sadd('ts:a', 'x')");
+    yes("SELECT kv.sadd('ts:a', 'y')");
+    assert_eq!(one::<i64>("SELECT kv.scard('ts:a')"), Some(2));
+    yes("SELECT kv.sismember('ts:a', 'y')");
+    no("SELECT kv.sismember('ts:a', 'z')");
+    assert_eq!(text("SELECT string_agg(m, ',') FROM kv.smembers('ts:a') m").as_deref(), Some("x,y"));
+    raises("kv.get('ts:a')", "wrong_object_type");
+    raises("kv.hset('ts:a', 'f', 'v')", "wrong_object_type");
+    raises("kv.sadd('ts:a', repeat('m', 65))", "program_limit_exceeded");
+    yes("SELECT kv.srem('ts:a', 'x')");
+    yes("SELECT kv.srem('ts:a', 'y')");
+    assert_eq!(one::<i64>("SELECT kv.ttl('ts:a')"), Some(-2), "an emptied set is deleted");
+    verify();
+}
+
+/// Every way a set goes away frees its members; a full pool is a clean 54000.
+#[pg_test]
+fn set_pool_reclamation_and_exhaustion() {
+    let base = set_used();
+    Spi::run("SELECT kv.sadd('tt:a', 'm' || i) FROM generate_series(1, 40) i").unwrap();
+    assert_eq!(set_used(), base + 40);
+    yes("SELECT kv.del('tt:a')");
+    Spi::run("SELECT kv.sadd('tt:b', 'm' || i) FROM generate_series(1, 40) i").unwrap();
+    Spi::run("SELECT kv.set('tt:b', 'plain')").unwrap();
+    yes("SELECT kv.del('tt:b')");
+    Spi::run("SELECT kv.sadd('tt:c', 'm' || i) FROM generate_series(1, 40) i").unwrap();
+    yes("SELECT kv.expire('tt:c', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    yes("SELECT kv.sadd('tt:c', 'x')");
+    assert_eq!(set_used(), base + 1, "the expired set's members were freed");
+    yes("SELECT kv.del('tt:c')");
+    assert_eq!(set_used(), base);
+    let free = 256 - base;
+    Spi::run(&format!("SELECT kv.sadd('tt:full' || (i % 5), 'm' || i) FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.sadd('tt:full0', 'more')", "program_limit_exceeded");
+    raises("kv.sadd('tt:new', 'more')", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tt:new')"), Some(-2));
+    verify();
+    Spi::run("SELECT kv.del('tt:full' || i) FROM generate_series(0, 4) i").unwrap();
+    assert_eq!(set_used(), base);
+    Spi::run("SELECT kv.sadd('tw:s' || i, 'm') FROM generate_series(1, 100) i").unwrap();
+    Spi::run("SELECT kv.set('tw:k' || i, 'v') FROM generate_series(1, 4000) i").unwrap();
+    let left = one::<i64>("SELECT count(*) FROM generate_series(1, 100) i WHERE kv.scard('tw:s' || i) > 0").unwrap_or(-1);
+    assert!(left < 100, "no set was evicted");
+    assert_eq!(set_used(), base + left);
+    verify();
+    Spi::run("SELECT kv.del('tw:s' || i) FROM generate_series(1, 100) i").unwrap();
+    Spi::run("SELECT kv.del('tw:k' || i) FROM generate_series(1, 4000) i").unwrap();
+    assert_eq!(set_used(), base);
+}
