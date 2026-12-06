@@ -1,0 +1,15 @@
+#19 [pgrx-test 6/6] RUN --mount=type=cache,target=/home/tester/.cargo/registry,uid=1000     --mount=type=cache,target=/home/tester/target,uid=1000,id=pg_kv-test-target-16     cargo pgrx test pg16
+#19 4.675 running 12 tests
+#19 4.675 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ...        Using PgConfig("pg16") and `pg_config` from /usr/lib/postgresql/16/bin/pg_config
+#19 17.39 test tests::pg_force_unlock_breaks_any_lock ... ok
+#19 17.40 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#19 17.48 test tests::pg_lock_argument_validation ... ok
+#19 17.49 test tests::pg_lock_functions_reject_other_kinds ... ok
+#19 17.50 test tests::pg_lock_is_not_transactional ... ok
+#19 17.52 test tests::pg_lock_lifecycle ... ok
+#19 17.53 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#19 17.57 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#19 17.59 test tests::pg_set_nx_and_set_xx ... ok
+#19 17.60 test tests::pg_set_nx_on_expired_key ... ok
+#19 17.66 test tests::pg_stats_report_locks ... ok
+#19 17.68 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.00s

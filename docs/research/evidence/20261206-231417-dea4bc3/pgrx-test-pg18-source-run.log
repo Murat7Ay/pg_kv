@@ -1,0 +1,14 @@
+#19 6.703 running 12 tests
+#19 6.703 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ...        Using PgConfig("pg18") and `pg_config` from /usr/lib/postgresql/18/bin/pg_config
+#19 22.09 test tests::pg_force_unlock_breaks_any_lock ... ok
+#19 22.11 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#19 22.19 test tests::pg_lock_argument_validation ... ok
+#19 22.20 test tests::pg_lock_functions_reject_other_kinds ... ok
+#19 22.22 test tests::pg_lock_is_not_transactional ... ok
+#19 22.24 test tests::pg_lock_lifecycle ... ok
+#19 22.26 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#19 22.32 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#19 22.34 test tests::pg_set_nx_and_set_xx ... ok
+#19 22.35 test tests::pg_set_nx_on_expired_key ... ok
+#19 22.42 test tests::pg_stats_report_locks ... ok
+#19 22.43 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.82s

@@ -15,8 +15,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 |---|---|---|---|---|---|---|---|---|
 | 0 research docs | `docs/v1-research` | yes | n/a | n/a | n/a | yes | yes (PR #2) | no |
 | 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e; results accepted 2026-12-06) | yes | **no** (awaiting authorization) | no |
-| H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | no | no | no | no | no | no |
-| P element pool | — | no | | | | | | |
+| H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | yes | yes | yes (dea4bc3) | yes | **no** (awaiting authorization) | no |
+| P element pool | `refactor/element-pool` | in progress | | | | | | |
 | 2 Hash | — | no | | | | | | |
 | 3 Set | — | no | | | | | | |
 | 4 bytea/jsonb | — | no (D4 approved) | | | | | | |
@@ -55,8 +55,33 @@ execute it again.
 
 All pgbench runs: 0 failed transactions.
 
+### H1, commit dea4bc3 — `./ci/local.sh 15 16 17 18`, 2026-12-06
+
+Evidence: [`evidence/20261206-231417-dea4bc3/`](evidence/20261206-231417-dea4bc3/).
+
+| Major | Server | SQL suite | `#[pg_test]` | Lock mutual exclusion | Rate limit exact | Sweeper vs 16 writers (entries left) | Invalid UTF-8 refused | Build warnings |
+|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 12/12 | 105 657 / 0 | 1000 | 0 | yes | 0 |
+| 16 | 16.16 | pass | 12/12 | 82 598 / 0 | 1000 | 0 | yes | 0 |
+| 17 | 17.12 | pass | 12/12 | 86 851 / 0 | 1000 | 0 | yes | 0 |
+| 18 | 18.7 | pass | 12/12 ¹ | 76 635 / 0 | 1000 | 0 | yes | 0 |
+
+¹ Docker reused the PG 18 `pgrx-test` layer from `./ci/pgrx-test.sh 18` run
+earlier on identical `src/` (12/12, `pgrx-test-pg18-source-run.log`).
+
+All pgbench runs: 0 failed transactions; every `kv.verify()` OK; the smoke
+test's memory check (actual segment vs exact formula, README formula within
+1%) passed on every major.
+
+H1 review conclusions (clock restart semantics, hashing consistency, sweeper
+progress, UTF-8 handling) are in the commit message of dea4bc3 and README.
+UTF-8 finding: invalid text never reaches the store; pgrx refuses it while
+decoding arguments, with SQLSTATE `XX000` (generic). A cleaner `22021` on
+write would need byte-level argument handling in every function; recorded as
+debt below.
+
 ## Technical debt
 
-- Audit risks R3–R7 (clock, sweeper, hash seed, UTF-8, verify gaps): addressed in H1, not yet validated.
-- README memory formula understates usage by the 4/3 load factor: fixed in H1.
+- Non-UTF-8 text arguments are refused by pgrx with `XX000` rather than `22021` (H1 finding).
+- Verify gaps (orphaned pool nodes): addressed in P (global accounting in `kv.verify()`).
 - No fuzz harness yet (T1).

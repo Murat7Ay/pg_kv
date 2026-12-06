@@ -1,0 +1,2 @@
+#19 [pgrx-test 6/6] RUN --mount=type=cache,target=/home/tester/.cargo/registry,uid=1000     --mount=type=cache,target=/home/tester/target,uid=1000,id=pg_kv-test-target-18     cargo pgrx test pg18
+#19 CACHED (layer reused from the run in pgrx-test-pg18-source-run.log on identical src/)
