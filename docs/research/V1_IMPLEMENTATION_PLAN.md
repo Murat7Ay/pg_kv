@@ -220,9 +220,10 @@ decision D6. Bloom/Cuckoo/CMS/Top-K: fixed region allocation per structure, size
 | D1c | Lock protection | Separate kind; ordinary writes refuse live locks (`55006`); never evicted; per-shard quota so ordinary writes never fail | Implemented in PR 1 |
 | D2 | Pool locking | Striped pools, one partition per stripe | Decide in PR P |
 | D3 | Hash/Set pool shared or separate per type | Separate instances, separate GUCs | Decide in PR P |
-| D4 | bytea/jsonb API | Separate functions (`set_bytea`, `get_bytea`, `set_jsonb`, `get_jsonb`): `kv.set(text, jsonb)` overloads make untyped literals ambiguous | **Needs approval before PR 4** |
+| D4 | bytea/jsonb API | Separate functions `kv.set_bytea`/`kv.get_bytea`, `kv.set_jsonb`/`kv.get_jsonb`; `kv.set`/`kv.get` keep their signatures and behaviour; bytea fully binary-safe, jsonb keeps PostgreSQL jsonb semantics | **Approved** (2026-12-06) |
+| D7 | Hash/Set enabled by default | Hash 50 000 fields (64 B field, 256 B value), Set 100 000 members; ~72 MB → ~100 MB default shared memory, to be verified against the actual allocation; exhaustion is a clear SQL error, no silent eviction of live entries; document whether a limit of 0 needs a restart to reclaim memory | **Approved** (2026-12-06) |
 | D5 | `stats()` evolution | Append columns, add `stats_by_type()` | Decide in PR 5 |
-| D6 | HLL precision / storage | p = 14, dense registers in a dedicated region | **Needs approval before 6A** |
+| D6 | HLL precision / storage | p = 14 (~0.81% standard error); total HLL capacity and memory budget defined explicitly by GUC; a full HLL region returns a clear SQL error, never unbounded allocation or silent eviction of live structures | **Approved** (2026-12-06) |
 
 ## 5. Validation per PR
 

@@ -14,15 +14,15 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | Item | Branch | Implemented | Built | Tested | Validated 15–18 | Committed | Pushed | Merged |
 |---|---|---|---|---|---|---|---|---|
 | 0 research docs | `docs/v1-research` | yes | n/a | n/a | n/a | yes | yes (PR #2) | no |
-| 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e) | yes | **no** (awaiting authorization) | no |
+| 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e; results accepted 2026-12-06) | yes | **no** (awaiting authorization) | no |
 | H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | no | no | no | no | no | no |
 | P element pool | — | no | | | | | | |
 | 2 Hash | — | no | | | | | | |
 | 3 Set | — | no | | | | | | |
-| 4 bytea/jsonb | — | blocked on decision D4 | | | | | | |
+| 4 bytea/jsonb | — | no (D4 approved) | | | | | | |
 | 5 observability | — | no | | | | | | |
 | V verify-global | — | no | | | | | | |
-| 6A–6F probabilistic | — | 6A blocked on decision D6 | | | | | | |
+| 6A–6F probabilistic | — | no (D6 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -32,8 +32,9 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 |---|---|---|
 | D1 | `kv.set_nx` / `kv.set_xx` as separate functions | approved 2026-12-06 |
 | D1b | lock TTL as `interval` | approved 2026-12-06 |
-| D4 | bytea/jsonb API shape | open, ask before PR 4 |
-| D6 | HLL precision | open, ask before 6A |
+| D4 | bytea/jsonb: separate `set_bytea`/`get_bytea`/`set_jsonb`/`get_jsonb` | approved 2026-12-06 |
+| D6 | HLL p = 14 with an explicit total capacity/memory budget; full region = clear SQL error | approved 2026-12-06 |
+| D7 | Hash (50 000 fields) and Set (100 000 members) enabled by default | approved 2026-12-06 |
 
 ## Test results log
 
