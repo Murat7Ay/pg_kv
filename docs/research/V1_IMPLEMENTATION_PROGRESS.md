@@ -40,7 +40,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 
 ### PR 1, commit 3ba519e — `./ci/local.sh 15 16 17 18`, 2026-12-06
 
-Logs: `ci/results/20261206-224613-3ba519e/` (local, gitignored).
+Evidence: [`evidence/20261206-224613-3ba519e/`](evidence/20261206-224613-3ba519e/) (report, full SQL/load test log per major, pgrx test-result lines; full build logs stay local in `ci/results/`).
 
 | Major | Server | SQL suite | `#[pg_test]` | Lock mutual exclusion (acquisitions / violations) | Rate limit exact (allowed of 1000) | Stress verify | Build warnings |
 |---|---|---|---|---|---|---|---|

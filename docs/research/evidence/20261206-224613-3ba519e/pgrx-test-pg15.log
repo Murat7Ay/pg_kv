@@ -1,0 +1,20 @@
+#3 CACHED
+#6 CACHED
+#8 CACHED
+#9 CACHED
+#10 CACHED
+#11 CACHED
+#12 CACHED
+#19 110.3 running 11 tests
+#19 110.3 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ...        Using PgConfig("pg15") and `pg_config` from /usr/lib/postgresql/15/bin/pg_config
+#19 195.1 test tests::pg_force_unlock_breaks_any_lock ... ok
+#19 195.1 test tests::pg_lock_argument_validation ... ok
+#19 195.1 test tests::pg_lock_functions_reject_other_kinds ... ok
+#19 195.1 test tests::pg_lock_is_not_transactional ... ok
+#19 195.1 test tests::pg_lock_lifecycle ... ok
+#19 195.1 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#19 195.2 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#19 195.2 test tests::pg_set_nx_and_set_xx ... ok
+#19 195.2 test tests::pg_set_nx_on_expired_key ... ok
+#19 195.3 test tests::pg_stats_report_locks ... ok
+#19 195.3 test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 85.28s
