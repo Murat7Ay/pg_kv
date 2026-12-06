@@ -187,4 +187,25 @@ BEGIN
   PERFORM kv.verify();
 END $$;
 
+-- HyperLogLog region (pg_kv.max_hyperloglogs = 4): a full region refuses new
+-- structures with 54000, creates nothing, and never evicts a live one.
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  FOR i IN 1..4 LOOP ASSERT kv.pfadd('F' || i, 'x'); END LOOP;
+  ASSERT (SELECT hyperloglogs = 4 AND hyperloglog_capacity = 4 FROM kv.stats());
+  BEGIN PERFORM kv.pfadd('F5', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  BEGIN PERFORM kv.pfmerge('F6', 'F1'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT kv.ttl('F5') = -2 AND kv.ttl('F6') = -2, 'nothing was created';
+  FOR i IN 1..4 LOOP ASSERT kv.pfcount('F' || i) = 1, 'no live HyperLogLog was evicted'; END LOOP;
+  ASSERT kv.pfadd('F1', 'y') AND kv.pfcount('F1') = 2, 'existing ones still work';
+  PERFORM kv.del('F4');
+  ASSERT kv.pfadd('F5', 'x'), 'a freed block is reused';
+  PERFORM kv.verify();
+  PERFORM kv.flush();
+  ASSERT (SELECT hyperloglogs FROM kv.stats()) = 0, 'flush frees every block';
+END $$;
+
 SELECT 'limits OK' AS result;

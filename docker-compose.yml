@@ -17,6 +17,9 @@ services:
       - pg_kv.max_entries=200000
       - -c
       - pg_kv.max_value_bytes=256
+      # Probabilistic structures are off by default; the test server enables them.
+      - -c
+      - pg_kv.max_hyperloglogs=256
       - -c
       - shared_buffers=1GB
       - -c

@@ -13,6 +13,8 @@
   - Owner-only `kv.stats_reset()` zeroes the counters, not the gauges.
   - `docs/monitoring/postgres_exporter-queries.yaml` maps them to Prometheus metrics.
 - `kv.stats()` gains `hash_fields`, `hash_capacity`, `set_members` and `set_capacity`, appended after the existing columns.
+- Probabilistic-structure regions (`src/region.rs`): each type gets its own preallocated region of fixed-size blocks. Regions are off by default (capacity 0). A full region fails with `54000` and never evicts a live structure. A region's lock guards only its free list; a structure's contents are guarded by its key's shard lock. `kv.verify()` checks every region's free list, that each structure's block is in use and owned by exactly one key, and, with up to 150 shards, that blocks in use equal keys of the type.
+- HyperLogLog: `kv.pfadd(key, VARIADIC elements)`, `kv.pfcount(VARIADIC keys)`, `kv.pfmerge(dest, VARIADIC sources)`. Precision 14, 0.81 % standard error, Ertl's estimator, 12 KB per structure. Enable with `pg_kv.max_hyperloglogs` (default 0, off). `kv.stats()` gains `hyperloglogs` and `hyperloglog_capacity`; `kv.stats_by_type()` reports `hyperloglog`.
 
 - `kv.set_nx(key, value, ttl)` and `kv.set_xx(key, value, ttl)`: Redis `SET NX` / `SET XX`. They return whether the value was stored. `kv.set` is unchanged.
 - Locks: `kv.lock(key, token, ttl)`, `kv.unlock(key, token)`, `kv.extend(key, token, ttl)`. A lock is its own kind of key with an owner token and a mandatory TTL, and only the token holder can change it while it is live.

@@ -36,10 +36,11 @@ step "functional: sorted sets";   psql_in "$PG" -q -f /test/zset.sql 2>&1 | grep
 step "functional: hashes";        psql_in "$PG" -q -f /test/hash.sql 2>&1 | grep -E 'match the SQL|hash OK'
 step "functional: sets";          psql_in "$PG" -q -f /test/set.sql 2>&1 | grep -E 'match the SQL|set OK'
 step "functional: bytea and jsonb";  psql_in "$PG" -q -f /test/typed.sql | grep "typed OK"
+step "functional: HyperLogLog";    psql_in "$PG" -q -f /test/hll.sql | grep "hll OK"
 step "functional: statistics";     psql_in "$PG" -q -f /test/stats.sql | grep "stats OK"
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
-step "stress: strings + locks + sorted sets + hashes + sets mixed (32 clients, 20 s), kv.verify() running concurrently"
+step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog mixed (32 clients, 20 s), kv.verify() running concurrently"
 # kv.verify() runs throughout: it holds every shard lock at once and cross-checks
 # the element pools against the containers while the writers wait for it.
 ( set +e; v=0; f=0; end=$((SECONDS + 18))
@@ -50,11 +51,21 @@ step "stress: strings + locks + sorted sets + hashes + sets mixed (32 clients, 2
   echo "concurrent verify runs: $v ok, $f failed"
   [ "$f" = 0 ] && [ "$v" -gt 0 ] ) &
 VERIFIER=$!
-pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 \
+pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 | bench_summary
 wait "$VERIFIER"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
+
+step "HyperLogLog loses no update under concurrency (32 clients, 10 s, one key)"
+psql_in "$PG" -q -c "SELECT kv.del('hc-con'), kv.del('hc-ref')" \
+  -c "SELECT kv.pfadd('hc-ref', VARIADIC array_agg('c' || i)) FROM generate_series(1, 5000) i" >/dev/null
+pgbench_in "$PG" -c 32 -j 8 -T 10 -f /test/hll_concurrency.sql | bench_summary
+read -r con ref union < <(psql_in "$PG" -At -F ' ' \
+  -c "SELECT kv.pfcount('hc-con'), kv.pfcount('hc-ref'), kv.pfcount('hc-con', 'hc-ref')")
+echo "concurrent estimate: $con, sequential estimate: $ref, union: $union"
+[ "$con" = "$ref" ] && [ "$union" = "$ref" ] || { echo "FAIL: concurrent HyperLogLog differs from the sequential one"; exit 1; }
+psql_in "$PG" -q -c "SELECT kv.del('hc-con'), kv.del('hc-ref')" >/dev/null
 
 step "rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)"
 psql_in "$PG" -q -c "SELECT kv.del('rl-conc'), kv.del('rl-conc-allowed')" >/dev/null
@@ -105,11 +116,11 @@ step "small limits: pool exhaustion, eviction under load"
 SMALL=pgkv-test-small
 run_server "$SMALL" postgres -c shared_preload_libraries=pg_kv -c pg_kv.max_entries=1024 -c pg_kv.shards=4 \
   -c pg_kv.max_zset_members=200 -c pg_kv.max_member_bytes=16 -c pg_kv.max_hash_fields=100 -c pg_kv.max_set_members=100 \
-  -c pg_kv.sweep_interval_ms=50
+  -c pg_kv.max_hyperloglogs=4 -c pg_kv.sweep_interval_ms=50
 psql_in "$SMALL" -q -f /test/limits.sql | tail -2 | head -1
-pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 \
+pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 | bench_summary
 psql_in "$SMALL" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'" \
                      -c "SELECT 'stats: ' || row(s.*)::text FROM kv.stats() s"
 
@@ -119,6 +130,7 @@ out=$(psql_in pgkv-test-default -At -c "CREATE EXTENSION pg_kv" \
   -c "SELECT 'shared_preload_libraries = ' || current_setting('shared_preload_libraries') || ', kv.preloaded() = ' || kv.preloaded()")
 echo "$out"
 grep -q 'kv.preloaded() = true' <<<"$out" || { echo "FAIL: the image does not preload pg_kv by default"; exit 1; }
+psql_in pgkv-test-default -q -f /test/defaults.sql | grep "defaults OK"
 
 step "CREATE EXTENSION is refused when pg_kv is not preloaded"
 run_server pgkv-test-nopreload postgres -c shared_preload_libraries=

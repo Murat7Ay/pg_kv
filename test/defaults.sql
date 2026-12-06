@@ -1,0 +1,20 @@
+-- A server with every setting at its default: the probabilistic structures are
+-- off (decision D8) and say how to enable them; Hash and Set are on.
+DO $$
+BEGIN
+  ASSERT current_setting('pg_kv.max_hyperloglogs') = '0';
+  ASSERT (SELECT hyperloglog_capacity = 0 FROM kv.stats());
+  BEGIN PERFORM kv.pfadd('d:h', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.pfcount('d:h'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.pfmerge('d:h', 'd:g'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  ASSERT kv.ttl('d:h') = -2;
+  ASSERT current_setting('pg_kv.max_hash_fields') = '50000' AND current_setting('pg_kv.max_set_members') = '100000';
+  ASSERT kv.hset('d:hash', 'f', 'v') AND kv.sadd('d:set', 'm');
+  PERFORM kv.del('d:hash'), kv.del('d:set');
+  PERFORM kv.verify();
+END $$;
+
+SELECT 'defaults OK' AS result;

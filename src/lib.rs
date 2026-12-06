@@ -10,9 +10,11 @@
 
 mod bucket;
 mod hash;
+mod hll;
 mod list;
 mod lock;
 mod pool;
+mod region;
 mod set;
 mod store;
 mod zset;
@@ -28,9 +30,10 @@ use std::time::Duration;
 use lock::SetCond;
 use list::ListVal;
 use pool::Pool;
+use region::{BlockRef, RegionKind, N_REGIONS};
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_BYTES, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_BYTES, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -50,6 +53,9 @@ static MAX_HASH_FIELD_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 static MAX_HASH_VALUE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(256);
 static MAX_SET_MEMBERS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
 static MAX_SET_MEMBER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
+// Probabilistic structures (decision D8): each type has its own region, off
+// (0) by default; a restart is needed to change its size.
+static MAX_HYPERLOGLOGS: GucSetting<i32> = GucSetting::<i32>::new(0);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -69,6 +75,7 @@ fn geometry() -> Geometry {
         hash_value_max: MAX_HASH_VALUE_BYTES.get(),
         set_members: MAX_SET_MEMBERS.get(),
         set_member_max: MAX_SET_MEMBER_BYTES.get(),
+        regions: [(MAX_HYPERLOGLOGS.get(), hll::BYTES)],
     })
 }
 
@@ -379,6 +386,173 @@ fn canonical_jsonb(text: &str) -> String {
     }
 }
 
+/// Raises 55000 when the structure type `r` is disabled (its region has no
+/// blocks).
+fn check_region_enabled(kv: &Kv, r: RegionKind) {
+    if !kv.region(r).enabled() {
+        raise(
+            ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("pg_kv: {} structures are disabled ({} = 0)", r.name(), r.guc()),
+            Some(&format!("Set {} above 0 and restart PostgreSQL.", r.guc())),
+        );
+    }
+}
+
+/// Runs `f` on the block of the live structure of type `r` stored under
+/// `key`, with the key's shard lock held shared. None when the key is missing
+/// or expired; WRONGTYPE for another kind. Raises after the lock is released.
+fn block_read<R>(key: &str, r: RegionKind, f: impl FnOnce(&[u8]) -> Result<R, KvError>) -> Option<R> {
+    let kv = kv();
+    check_region_enabled(&kv, r);
+    let key = key.as_bytes();
+    if key.len() > kv.g.key_max {
+        return None;
+    }
+    let hash = kv.hash_key(key);
+    let shard = kv.shard_of(hash);
+    let result: Result<Option<R>, KvError> = {
+        let _g = kv.lock(shard, false);
+        let now = now();
+        unsafe {
+            match kv.find(shard, hash, key) {
+                Some(i) if !is_expired(kv.slot(shard, i), now) => {
+                    let s = kv.slot(shard, i);
+                    if (*s).kind != r.kind() {
+                        Err(KvError::WrongType)
+                    } else {
+                        (*s).last_access.store(now, Relaxed);
+                        let br: BlockRef = kv.read_val_as(s);
+                        f(kv.region(r).block_ref(br.block)).map(Some)
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
+    };
+    result.unwrap_or_else(|e| e.raise())
+}
+
+/// Runs `f(block, created)` on the structure of type `r` stored under `key`,
+/// with the key's shard lock held exclusively. With `create`, a missing or
+/// expired key first gets a new zeroed block, initialized by `create`; without
+/// it, `f` is not called and the result is None. A full region is 54000: no
+/// live structure is evicted or overwritten to make room. If `f` fails on a
+/// structure created by this call, the key is removed again. Errors are raised
+/// after the lock is released.
+fn block_write<R>(
+    key: &str,
+    r: RegionKind,
+    create: Option<&dyn Fn(&mut [u8])>,
+    f: impl FnOnce(&mut [u8], bool) -> Result<R, KvError>,
+) -> Option<R> {
+    let kv = kv();
+    check_region_enabled(&kv, r);
+    let key = key.as_bytes();
+    if create.is_some() {
+        kv.check_sizes(key, None);
+    } else if key.len() > kv.g.key_max {
+        return None;
+    }
+    let hash = kv.hash_key(key);
+    let shard = kv.shard_of(hash);
+    let region = *kv.region(r);
+    let result: Result<Option<R>, KvError> = {
+        let _g = kv.lock(shard, true);
+        let now = now();
+        unsafe {
+            let found = kv.find(shard, hash, key);
+            let slot = match found {
+                Some(i) if !is_expired(kv.slot(shard, i), now) => {
+                    if (*kv.slot(shard, i)).kind != r.kind() {
+                        Err(KvError::WrongType)
+                    } else {
+                        Ok(Some((i, false)))
+                    }
+                }
+                _ => match create {
+                    None => Ok(None),
+                    Some(init) => {
+                        // Release the expired value first (it may free a block
+                        // of this very region), then take a block. The region
+                        // lock is not held across insert_new, which may evict
+                        // (and free) another structure.
+                        if let Some(i) = found {
+                            kv.release_value(shard, kv.slot(shard, i));
+                        }
+                        let block = {
+                            let _r = kv.region_lock(r, true);
+                            region.alloc()
+                        };
+                        match block {
+                            None => {
+                                if let Some(i) = found {
+                                    kv.remove_at(shard, i);
+                                }
+                                Err(KvError::RegionFull(r))
+                            }
+                            Some(b) => {
+                                init(region.block_mut(b));
+                                let val = BlockRef::new(b);
+                                match found {
+                                    Some(i) => {
+                                        let s = kv.slot(shard, i);
+                                        kv.set_expiry(shard, s, 0);
+                                        kv.write_val_as(s, val);
+                                        (*s).kind = r.kind();
+                                        Ok(Some((i, true)))
+                                    }
+                                    None => match kv.insert_new(shard, hash, key, as_bytes(&val), r.kind(), 0, now) {
+                                        Ok(i) => Ok(Some((i, true))),
+                                        Err(e) => {
+                                            let _r = kv.region_lock(r, true);
+                                            region.free(b);
+                                            Err(e)
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                },
+            };
+            match slot {
+                Err(e) => Err(e),
+                Ok(None) => Ok(None),
+                Ok(Some((i, created))) => {
+                    let s = kv.slot(shard, i);
+                    (*s).last_access.store(now, Relaxed);
+                    let br: BlockRef = kv.read_val_as(s);
+                    let res = f(region.block_mut(br.block), created);
+                    if res.is_err() && created {
+                        kv.remove_at(shard, i);
+                    }
+                    res.map(Some)
+                }
+            }
+        }
+    };
+    result.unwrap_or_else(|e| e.raise())
+}
+
+/// Union of the HyperLogLogs under `keys` (one byte per register); missing
+/// keys count as empty. Each key is read under its own shard lock in turn, so
+/// the union is not one atomic snapshot of all keys.
+fn hll_union(keys: impl IntoIterator<Item = Option<String>>) -> Box<[u8; hll::REGISTERS]> {
+    let mut acc = Box::new([0u8; hll::REGISTERS]);
+    for key in keys {
+        let key = key.unwrap_or_else(|| null_argument("key"));
+        block_read(&key, RegionKind::Hll, |regs| {
+            hll::merge_into(&mut acc, regs);
+            Ok(())
+        });
+    }
+    acc
+}
+
+fn null_argument(what: &str) -> ! {
+    raise(ERRCODE_NULL_VALUE_NOT_ALLOWED, format!("pg_kv: {what} must not be NULL"), None)
+}
+
 /// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -390,17 +564,29 @@ fn kind_name(kind: u32) -> &'static str {
         KIND_SET => "set",
         KIND_BYTES => "bytea",
         KIND_JSON => "jsonb",
+        KIND_HLL => "hyperloglog",
         _ => "unknown",
     }
 }
 
-/// Bytes held by live data: occupied slots plus pool nodes in use. Indexes,
-/// headers and free slots are the rest of `memory_total`.
-fn memory_used(kv: &Kv, entries: i64, zset: i64, hash: i64, set: i64) -> i64 {
+/// Bytes held by live data: occupied slots, pool nodes and region blocks in
+/// use. Indexes, headers and free slots, nodes and blocks are the rest of
+/// `memory_total`.
+fn memory_used(kv: &Kv, entries: i64, zset: i64, hash: i64, set: i64, blocks: &[i64; N_REGIONS]) -> i64 {
     entries * kv.g.slot_size as i64
         + zset * kv.g.zpool.node_size as i64
         + hash * kv.g.hpool.node_size as i64
         + set * kv.g.spool.node_size as i64
+        + blocks.iter().zip(&kv.regions).map(|(&n, r)| n * r.g.block_size as i64).sum::<i64>()
+}
+
+/// Blocks in use in every region, each read under its region lock.
+fn region_used(kv: &Kv) -> [i64; N_REGIONS] {
+    std::array::from_fn(|i| {
+        let r = RegionKind::ALL[i];
+        let _r = kv.region_lock(r, false);
+        unsafe { kv.region(r).used() as i64 }
+    })
 }
 
 fn timestamptz(ts: i64) -> Option<TimestampWithTimeZone> {
@@ -488,6 +674,9 @@ struct Accounting {
     /// (kind, container id): ids are unique per element pool, not across pools.
     owners: std::collections::HashSet<(u32, u64)>,
     duplicate_owner: bool,
+    /// Keys per region type, and the (region, block) pairs they own.
+    region_keys: [u64; N_REGIONS],
+    blocks: std::collections::HashSet<(usize, u32)>,
 }
 
 impl Accounting {
@@ -529,6 +718,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
             KIND_BUCKET => Some(bucket::VAL_SIZE),
             KIND_ZSET => Some(std::mem::size_of::<ZsetVal>()),
             KIND_HASH | KIND_SET => Some(std::mem::size_of::<ListVal>()),
+            kind if RegionKind::of_kind(kind).is_some() => Some(std::mem::size_of::<BlockRef>()),
             _ => None,
         };
         if (*s).kind == KIND_JSON && std::str::from_utf8(kv.val_of(s)).is_err() {
@@ -581,6 +771,28 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
             }
             acc.set_elements += sv.count as u64;
             acc.owner(KIND_SET, sv.owner);
+        }
+        if let Some(r) = RegionKind::of_kind((*s).kind) {
+            let br: BlockRef = kv.read_val_as(s);
+            let in_use = {
+                let _r = kv.region_lock(r, false);
+                kv.region(r).in_use(br.block)
+            };
+            if !in_use {
+                return Some(format!("{} in slot {i} points to block {} that is not in use", r.name(), br.block));
+            }
+            if !acc.blocks.insert((r.index(), br.block)) {
+                return Some(format!("{} block {} is owned by two keys", r.name(), br.block));
+            }
+            acc.region_keys[r.index()] += 1;
+            // The shard lock guards the block's contents.
+            let block = kv.region(r).block_ref(br.block);
+            let check = match r {
+                RegionKind::Hll => hll::check(block),
+            };
+            if let Err(e) = check {
+                return Some(format!("{} in slot {i}: {e}", r.name()));
+            }
         }
     }
     let sh = kv.shard(shard);
@@ -1206,6 +1418,49 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
         requires = [_set_jsonb_text, _get_jsonb_text],
     );
 
+    // ------------------------------------------------------------ HyperLogLog
+
+    /// Adds elements to the HyperLogLog under `key`, creating it when missing.
+    /// True when the estimate may have changed (a register grew or the key was
+    /// created), as Redis' PFADD. Needs `pg_kv.max_hyperloglogs` > 0; 54000 when
+    /// every HyperLogLog block is in use.
+    #[pg_extern]
+    fn pfadd(key: &str, elements: VariadicArray<'_, &str>) -> bool {
+        let elements: Vec<&str> = elements.iter().map(|e| e.unwrap_or_else(|| null_argument("element"))).collect();
+        let zero = |_: &mut [u8]| {};
+        block_write(key, RegionKind::Hll, Some(&zero), |regs, created| {
+            let mut changed = created;
+            for e in &elements {
+                changed |= hll::add(regs, e.as_bytes());
+            }
+            Ok(changed)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Estimated number of distinct elements added to the HyperLogLogs under
+    /// `keys` (of their union when several are given; standard error 0.81 %).
+    /// Missing keys count as empty. With several keys each is read under its
+    /// own lock in turn, not as one atomic snapshot.
+    #[pg_extern]
+    fn pfcount(keys: VariadicArray<'_, String>) -> i64 {
+        let acc = hll_union(keys.iter());
+        hll::estimate(&acc) as i64
+    }
+
+    /// Stores the union of `dest` and the `sources` HyperLogLogs in `dest`,
+    /// creating it when missing (its TTL is kept when it exists). Sources are
+    /// read one at a time under their own locks; missing ones count as empty.
+    #[pg_extern]
+    fn pfmerge(dest: &str, sources: VariadicArray<'_, String>) {
+        let acc = hll_union(sources.iter());
+        let zero = |_: &mut [u8]| {};
+        block_write(dest, RegionKind::Hll, Some(&zero), |regs, _| {
+            hll::merge_packed(&acc, regs);
+            Ok(())
+        });
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -1299,6 +1554,24 @@ $$;
                     Ok(_) => None,
                 };
             }
+            for r in RegionKind::ALL {
+                if problem.is_some() {
+                    break;
+                }
+                let used = {
+                    let _r = kv.region_lock(r, false);
+                    unsafe { kv.region(r).check() }
+                };
+                let held = acc.region_keys[r.index()];
+                problem = match used {
+                    Err(p) => Some(format!("{} region is inconsistent: {p}", r.name())),
+                    Ok(used) if global && used as u64 != held => Some(format!(
+                        "{} region has {used} blocks in use but {held} keys hold one",
+                        r.name()
+                    )),
+                    Ok(_) => None,
+                };
+            }
             if problem.is_none() && global && acc.duplicate_owner {
                 problem = Some("two containers of one type share an element-pool id".to_string());
             }
@@ -1346,6 +1619,8 @@ $$;
             name!(memory_used, i64),
             name!(memory_total, i64),
             name!(stats_reset, Option<TimestampWithTimeZone>),
+            name!(hyperloglogs, i64),
+            name!(hyperloglog_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -1369,6 +1644,7 @@ $$;
             let _s = kv.set_lock(false);
             (unsafe { kv.spool.used() }) as i64
         };
+        let blocks = region_used(&kv);
         let h = unsafe { &*kv.hdr };
         TableIterator::once((
             entries,
@@ -1391,9 +1667,11 @@ $$;
             kv.g.spool.nodes as i64,
             h.expired.load(Relaxed) as i64,
             h.sweeper_runs.load(Relaxed) as i64,
-            memory_used(&kv, entries, zset_members, hash_fields, set_members),
+            memory_used(&kv, entries, zset_members, hash_fields, set_members, &blocks),
             kv.g.total as i64,
             timestamptz(h.stats_reset.load(Relaxed)),
+            blocks[RegionKind::Hll.index()],
+            kv.region(RegionKind::Hll).g.blocks as i64,
         ))
     }
 
@@ -1434,6 +1712,8 @@ $$;
             KIND_SET => kv.g.spool.node_size,
             _ => 0,
         } as i64;
+        // Bytes per key outside its slot: a region block.
+        let block = |kind: u32| RegionKind::of_kind(kind).map_or(0, |r| kv.region(r).g.block_size as i64);
         let rows: Vec<_> = (0..=KIND_MAX)
             .map(|kind| {
                 let k = kind as usize;
@@ -1441,7 +1721,7 @@ $$;
                     kind_name(kind).to_string(),
                     keys[k],
                     elements[k],
-                    keys[k] * kv.g.slot_size as i64 + elements[k] * node(kind),
+                    keys[k] * (kv.g.slot_size as i64 + block(kind)) + elements[k] * node(kind),
                 )
             })
             .collect();
@@ -1642,6 +1922,14 @@ pub extern "C-unwind" fn _PG_init() {
         65535,
     );
     define_int(
+        c"pg_kv.max_hyperloglogs",
+        c"Number of HyperLogLog structures (kv.pfadd) the server can hold (0 disables them).",
+        c"Each takes a preallocated 12 KB block (precision 14, 0.81% standard error); creating one fails with 54000 when all are in use.",
+        &MAX_HYPERLOGLOGS,
+        0,
+        1 << 20,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -1685,6 +1973,7 @@ pub mod pg_test {
             "pg_kv.max_zset_members=512",
             "pg_kv.max_hash_fields=256",
             "pg_kv.max_set_members=256",
+            "pg_kv.max_hyperloglogs=8",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }

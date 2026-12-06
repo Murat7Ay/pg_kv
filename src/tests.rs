@@ -510,9 +510,103 @@ fn stats_by_type_matches_stats() {
     yes("SELECT (SELECT sum(memory_bytes) FROM kv.stats_by_type()) = (SELECT memory_used FROM kv.stats())");
     yes("SELECT (SELECT sum(elements) FROM kv.stats_by_type()) = \
          (SELECT zset_members + hash_fields + set_members FROM kv.stats())");
+    Spi::run("SELECT kv.pfadd('to:p', 'x')").unwrap();
+    yes("SELECT (SELECT sum(memory_bytes) FROM kv.stats_by_type()) = (SELECT memory_used FROM kv.stats())");
+    yes("SELECT keys = 1 FROM kv.stats_by_type() WHERE kind = 'hyperloglog'");
     yes("SELECT elements >= 4 FROM kv.stats_by_type() WHERE kind = 'hash'");
     Spi::run("SELECT kv.stats_reset()").unwrap();
     yes("SELECT hits = 0 AND sets = 0 AND stats_reset IS NOT NULL FROM kv.stats()");
     yes("SELECT kv.del('to:h')");
     yes("SELECT kv.del('to:s')");
+    yes("SELECT kv.del('to:p')");
+}
+
+fn hll_used() -> i64 {
+    one::<i64>("SELECT hyperloglogs FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn hll_basics_and_accuracy() {
+    let base = hll_used();
+    yes("SELECT kv.pfadd('th:a', 'x', 'y', 'z')");
+    no("SELECT kv.pfadd('th:a', 'x', 'y')");
+    assert_eq!(one::<i64>("SELECT kv.pfcount('th:a')"), Some(3));
+    assert_eq!(one::<i64>("SELECT kv.pfcount('th:missing')"), Some(0));
+    yes("SELECT kv.pfadd('th:empty', VARIADIC ARRAY[]::text[])");
+    assert_eq!(one::<i64>("SELECT kv.pfcount('th:empty')"), Some(0));
+    assert_eq!(hll_used(), base + 2);
+
+    // 20 000 distinct elements in two overlapping halves: each estimate and the
+    // union within 3.25 % (four standard errors of p = 14).
+    Spi::run("SELECT kv.pfadd('th:b', VARIADIC array_agg('e' || i)) FROM generate_series(1, 12000) i").unwrap();
+    Spi::run("SELECT kv.pfadd('th:c', VARIADIC array_agg('e' || i)) FROM generate_series(8001, 20000) i").unwrap();
+    yes("SELECT abs(kv.pfcount('th:b') - 12000) <= 390");
+    yes("SELECT abs(kv.pfcount('th:b', 'th:c') - 20000) <= 650");
+    yes("SELECT abs(kv.pfcount('th:b', 'th:c', 'th:missing') - 20000) <= 650");
+    Spi::run("SELECT kv.pfmerge('th:u', 'th:b', 'th:c')").unwrap();
+    yes("SELECT kv.pfcount('th:u') = kv.pfcount('th:b', 'th:c')");
+    // pfmerge includes the destination's own registers.
+    Spi::run("SELECT kv.pfmerge('th:a', 'th:b')").unwrap();
+    yes("SELECT kv.pfcount('th:a') = kv.pfcount('th:a', 'th:b')");
+
+    raises("kv.pfadd('th:a', NULL)", "null_value_not_allowed");
+    raises("kv.pfcount('th:a', NULL)", "null_value_not_allowed");
+    Spi::run("SELECT kv.set('th:str', 'v')").unwrap();
+    raises("kv.pfadd('th:str', 'x')", "wrong_object_type");
+    raises("kv.pfcount('th:str')", "wrong_object_type");
+    raises("kv.pfmerge('th:str', 'th:a')", "wrong_object_type");
+    raises("kv.pfmerge('th:a', 'th:str')", "wrong_object_type");
+    raises("kv.get('th:a')", "wrong_object_type");
+    verify();
+
+    // Every way a key goes away frees its block.
+    let before = hll_used();
+    Spi::run("SELECT kv.set('th:u', 'plain')").unwrap();
+    assert_eq!(hll_used(), before - 1, "set over a HyperLogLog frees its block");
+    yes("SELECT kv.expire('th:c', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    assert_eq!(one::<i64>("SELECT kv.pfcount('th:c')"), Some(0));
+    yes("SELECT kv.pfadd('th:c', 'fresh')");
+    assert_eq!(one::<i64>("SELECT kv.pfcount('th:c')"), Some(1), "an expired HyperLogLog starts empty");
+    assert_eq!(hll_used(), before - 1);
+    for k in ["th:a", "th:b", "th:c", "th:empty", "th:str", "th:u"] {
+        yes(&format!("SELECT kv.del('{k}')"));
+    }
+    assert_eq!(hll_used(), base);
+    verify();
+}
+
+#[pg_test]
+fn hll_region_exhaustion_and_eviction() {
+    let base = hll_used();
+    let free = 8 - base;
+    Spi::run(&format!("SELECT kv.pfadd('tf:' || i, 'x') FROM generate_series(1, {free}) i")).unwrap();
+    assert_eq!(hll_used(), 8);
+    raises("kv.pfadd('tf:new', 'x')", "program_limit_exceeded");
+    raises("kv.pfmerge('tf:new2', 'tf:1')", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tf:new')"), Some(-2), "nothing is created when the region is full");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tf:new2')"), Some(-2));
+    // Existing structures keep working and nothing was evicted for room.
+    yes("SELECT kv.pfadd('tf:1', 'y')");
+    assert_eq!(one::<i64>("SELECT kv.pfcount('tf:1')"), Some(2));
+    assert_eq!(one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.pfcount('tf:' || i) > 0")), Some(free));
+    // An expired HyperLogLog's block is reused by the next one created in its key.
+    yes("SELECT kv.expire('tf:1', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    yes("SELECT kv.pfadd('tf:1', 'z')");
+    assert_eq!(hll_used(), 8);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tf:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    assert_eq!(hll_used(), base);
+
+    // Keyspace eviction (the ordinary LRU on a full shard) releases blocks.
+    Spi::run(&format!("SELECT kv.pfadd('tg:' || i, 'x') FROM generate_series(1, {free}) i")).unwrap();
+    Spi::run("SELECT kv.set('tg:k' || i, 'v') FROM generate_series(1, 4000) i").unwrap();
+    let left = one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.pfcount('tg:' || i) > 0"))
+        .unwrap_or(-1);
+    assert_eq!(hll_used(), base + left);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tg:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    Spi::run("SELECT kv.del('tg:k' || i) FROM generate_series(1, 4000) i").unwrap();
+    assert_eq!(hll_used(), base);
 }

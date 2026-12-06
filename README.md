@@ -188,6 +188,33 @@ SELECT kv.srem('online', 'user:42');             -- an emptied set is deleted, a
 
 Members come from one pool shared by every set, `pg_kv.max_set_members` members (default 100 000), each at most `pg_kv.max_set_member_bytes` (64) bytes. When the pool is full, `kv.sadd` of a new member fails with `54000` (`the set member pool is full`); nothing is evicted to make room. A set key is a key like any other: it counts against `pg_kv.max_entries`, can expire and be evicted, and its members go back to the pool.
 
+### Probabilistic structures
+
+HyperLogLog is available now. Bloom and Cuckoo filters, Count-Min, Top-K and bitmaps follow the same model:
+- Each type has its own preallocated region of fixed-size blocks and its own capacity setting.
+- **All of them are off by default** (capacity 0). To enable one, set its capacity and restart PostgreSQL.
+- While a type is off, its functions fail with `55000` and a hint naming the setting.
+- A full region fails with `54000` when a new structure is created. Live structures are never evicted or overwritten to make room. Existing structures keep working.
+- A structure is a key like any other. It counts against `pg_kv.max_entries`, can expire, and can be evicted by the ordinary keyspace LRU when its shard is full. `kv.set` or `kv.del` over it, expiry and eviction return its block to the region.
+
+#### HyperLogLog (distinct counts)
+
+```sql
+-- postgresql.conf: pg_kv.max_hyperloglogs = 1000   (12 MB; restart)
+SELECT kv.pfadd('visitors:2026-12-07', 'user:42', 'user:7');   -- true if the estimate may have changed
+SELECT kv.pfcount('visitors:2026-12-07');                      -- ≈ distinct elements added
+SELECT kv.pfcount('visitors:2026-12-06', 'visitors:2026-12-07'); -- ≈ distinct in the union
+SELECT kv.pfmerge('visitors:week', 'visitors:2026-12-06', 'visitors:2026-12-07');
+```
+
+- **Precision:** precision 14, 16 384 6-bit registers in a 12 KB block per HyperLogLog.
+- **Accuracy:** the standard error is 0.81 % at any cardinality. The estimator is Ertl's improved one, the one Redis uses.
+- **Elements:** text, compared as bytes. Hashing uses a fixed key, so the same elements give the same estimate on every server and after restarts.
+- **Capacity:** `pg_kv.max_hyperloglogs` structures (default 0, off). Memory is `max_hyperloglogs × (12 288 + 4) B`, all of it reserved at server start.
+- `kv.pfadd` creates a missing key, even with no elements (`VARIADIC ARRAY[]::text[]`). `kv.pfmerge` creates a missing destination and includes its own registers. Both keep an existing key's TTL.
+- **Multiple keys:** `kv.pfcount` and `kv.pfmerge` read each source key under its own shard lock, one after another, not as one atomic snapshot (Redis is single-threaded, so its reads are atomic). Missing keys count as empty.
+- **Errors:** a `NULL` element, or a `NULL` key among `kv.pfcount`'s keys or `kv.pfmerge`'s sources, fails with `22004`. (A `NULL` first argument returns `NULL`, as for every pg_kv function.) A full region fails with `54000`, and nothing is created.
+
 ### Binary and JSON values
 
 ```sql
@@ -205,7 +232,7 @@ SELECT kv.get_jsonb('cfg') ->> 'retries';        -- '3': jsonb operators work on
 
 ### Value kinds
 
-A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set or a lock:
+A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set, a HyperLogLog or a lock:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
 - `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
@@ -237,8 +264,9 @@ builder.Services.AddRateLimiter(o => o
   - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B + 4/3 × 4 B)`, about 12 MB with the defaults.
   - Hash field pool: `max_hash_fields × (max_hash_field_bytes + max_hash_value_bytes + 32 B + 4/3 × 4 B)`, about 18 MB with the defaults.
   - Set member pool: `max_set_members × (max_set_member_bytes + 32 B + 4/3 × 4 B)`, about 10 MB with the defaults.
-  - Each pool is preallocated whole at server start and never grows. Setting a pool's size GUC to 0 disables that type and gives back its memory, but like every pg_kv setting it takes effect only after a restart.
-  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 2` LWLocks (128 B each) from PostgreSQL's lock array.
+  - Probabilistic structures: one region per type, `capacity × (block size + 4 B)`. HyperLogLog blocks are 12 288 B. Every region is 0 B by default.
+  - Each pool and region is preallocated whole at server start and never grows. Setting a pool's size GUC to 0 disables that type and gives back its memory, but like every pg_kv setting it takes effect only after a restart.
+  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 4` LWLocks (128 B each) from PostgreSQL's lock array: one per shard, one per element pool and one per probabilistic region. A region's lock guards only its free list. A structure's contents are guarded by its key's shard lock.
 - **Sharding:** the key table is split into `pg_kv.shards` shards (default 64), each with its own LWLock. Reads take a shared lock and writes an exclusive one, on that shard only.
 - **Hash table per shard:** open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each shard stays at most about 75% full.
 - **Hashing:** keys and sorted-set members are hashed with SipHash-1-3, keyed with a random seed drawn at server start. Clients cannot precompute keys that collide into one shard or probe run (hash flooding).
@@ -292,6 +320,7 @@ Then, in either case:
 | `pg_kv.max_hash_value_bytes` | 256 | max hash field value size (32–65535) |
 | `pg_kv.max_set_members` | 100000 | total set members across all sets (0 disables sets); `kv.sadd` of a new member fails with `54000` when the pool is full |
 | `pg_kv.max_set_member_bytes` | 64 | max set member size (1–65535) |
+| `pg_kv.max_hyperloglogs` | 0 (off) | HyperLogLog structures (0–1 048 576), 12 KB each, reserved at start; creating one fails with `54000` when all are in use |
 | `pg_kv.lock_shard_percent` | 50 | share of each shard's capacity that locks may take (1–90); `kv.lock` fails with `54000` beyond it |
 
 ## Semantics: read this before using it
@@ -323,8 +352,9 @@ SELECT kv.stats_reset();           -- owner-only: zero the counters
 | `locks`, `locks_fullest_shard`, `lock_capacity_per_shard` | gauge | locks held, in the fullest shard, and the per-shard quota |
 | `lock_rejections` | counter | `kv.lock` calls refused by the quota |
 | `zset_members` / `zset_capacity`, `hash_fields` / `hash_capacity`, `set_members` / `set_capacity` | gauge | element pool usage and size |
-| `memory_used` | gauge | bytes held by live keys and elements (occupied slots and pool nodes) |
+| `memory_used` | gauge | bytes held by live data: occupied slots, pool nodes and region blocks |
 | `memory_total`, `shmem_bytes` | gauge | bytes of shared memory reserved by pg_kv |
+| `hyperloglogs` / `hyperloglog_capacity` | gauge | HyperLogLog blocks in use / region size (`pg_kv.max_hyperloglogs`) |
 | `stats_reset` | timestamptz | when the counters were last reset (server start or `kv.stats_reset()`) |
 
 `kv.stats()` reads per-shard counters under shared locks and is cheap. `kv.stats_by_type()` scans every slot, O(`pg_kv.max_entries`), so poll it at monitoring intervals, not per request.
@@ -354,12 +384,13 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 | SQLSTATE | Condition | When |
 |---|---|---|
 | `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, hash, bytea or jsonb key, `kv.zadd`, `kv.hset` or `kv.sadd` on a string, `kv.unlock` on a string |
-| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; the key's shard is at its lock quota (`kv.lock`) |
+| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; probabilistic region full (new structure); the key's shard is at its lock quota (`kv.lock`) |
 | `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |
 | `22003` | `numeric_value_out_of_range` | `kv.incr` overflow |
-| `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; sorted sets disabled |
+| `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; a type disabled by its capacity setting (sorted sets, hashes, sets, HyperLogLog) |
+| `22004` | `null_value_not_allowed` | a `NULL` element in `kv.pfadd`, or a `NULL` key among `kv.pfcount`'s keys or `kv.pfmerge`'s sources |
 | `XX001` | `data_corrupted` | `kv.verify()` found an inconsistency |
 
 ## Tests
@@ -389,8 +420,10 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
   - shard counters match the slots;
   - every key is reachable;
   - every sorted set is a well-formed treap whose members are all indexed;
+  - every probabilistic structure's block is in use, owned by exactly one key and well formed (HyperLogLog registers hold possible ranks);
   - each element pool's free list, index and usage count agree;
   - the containers' element counts add up to each pool's usage, and no two containers share an id, so no element is orphaned or shared (with up to 150 shards; above that, a backend cannot hold every shard lock at once, and `kv.verify()` says in a NOTICE that it skipped this cross-check).
+- **HyperLogLog under concurrency:** 32 clients add random elements of 1..5000 to one HyperLogLog. Its estimate, and its union with a HyperLogLog built sequentially from 1..5000, must equal that sequential one's exactly, so no register update was lost. `hll.sql` checks accuracy at cardinalities from 10 to 100 000, unions, merges, TTLs and every error.
 - **Rate-limit exactness:** 16 clients hit one bucket and must get exactly its capacity.
 - **Lock exclusivity:** 32 clients compete for 4 locks; while holding one, each bumps a holder counter that must read exactly 1, and tries foreign-token unlock and extend, which must fail.
 - **Tiny-limits server** (1024 keys, 200 sorted-set members) covers:
@@ -398,9 +431,11 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
   - the per-shard lock quota: no lock is evicted, `kv.lock` fails with `54000`, ordinary keys still fit, and expired locks are reclaimed to make room;
   - reuse of freed nodes;
   - eviction freeing sorted-set members;
+  - a full HyperLogLog region (4 structures): `54000`, nothing created, nothing evicted, freed blocks reused;
   - the same stress run under constant eviction.
 - **Installation checks:**
   - the image preloads pg_kv with its default command;
+  - with every setting at its default, the probabilistic structures are off (`55000` with a hint) while hashes and sets are on (`defaults.sql`);
   - `CREATE EXTENSION` is refused, and nothing is installed, on a server that did not preload it.
 
 ## Benchmark

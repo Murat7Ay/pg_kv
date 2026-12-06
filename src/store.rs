@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use crate::pool::{Pool, PoolGeom};
 use crate::list::{self, LNode, ListVal};
+use crate::region::{BlockRef, Region, RegionGeom, RegionKind, N_REGIONS};
 use crate::zset::ZNode;
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0005;
+pub const MAGIC: u64 = 0x7067_6b76_0000_0006;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 /// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
@@ -46,7 +47,9 @@ pub const KIND_BYTES: u32 = 6;
 /// A jsonb value from `kv.set_jsonb`, stored as its canonical text
 /// (`jsonb_out`) and parsed again by `kv.get_jsonb`.
 pub const KIND_JSON: u32 = 7;
-pub const KIND_MAX: u32 = KIND_JSON;
+/// A HyperLogLog (`kv.pfadd`): the value is a `BlockRef` into the HLL region.
+pub const KIND_HLL: u32 = 8;
+pub const KIND_MAX: u32 = KIND_HLL;
 
 #[repr(C)]
 pub struct Header {
@@ -137,6 +140,8 @@ pub struct Geometry {
     pub hpool: PoolGeom,
     /// Set element pool (`pg_kv.max_set_members` nodes; 0 disables sets).
     pub spool: PoolGeom,
+    /// One fixed-size block region per `RegionKind` (0 blocks = disabled).
+    pub regions: [RegionGeom; N_REGIONS],
     pub total: usize,
 }
 
@@ -154,6 +159,8 @@ pub struct Limits {
     pub hash_value_max: i32,
     pub set_members: i32,
     pub set_member_max: i32,
+    /// Per `RegionKind`: (structures, bytes per structure).
+    pub regions: [(i32, usize); N_REGIONS],
 }
 
 impl Geometry {
@@ -192,7 +199,14 @@ impl Geometry {
             l.set_member_max as usize,
             0,
         );
-        let total = spool.end;
+        let mut end = spool.end;
+        let regions = std::array::from_fn(|r| {
+            let (blocks, size) = l.regions[r];
+            let g = RegionGeom::new(end, blocks.max(0) as u32, size);
+            end = g.end;
+            g
+        });
+        let total = end;
         Geometry {
             nshards,
             slots_per_shard,
@@ -206,13 +220,20 @@ impl Geometry {
             zpool,
             hpool,
             spool,
+            regions,
             total,
         }
     }
 
-    /// LWLocks in the tranche: one per shard, then one per element pool.
+    /// LWLocks in the tranche: one per shard, one per element pool, then one
+    /// per region.
     pub fn nlocks(&self) -> u32 {
-        self.nshards + 3
+        self.nshards + 3 + N_REGIONS as u32
+    }
+
+    /// Tranche index of a region's lock.
+    pub fn region_lock(&self, r: RegionKind) -> u32 {
+        self.nshards + 3 + r.index() as u32
     }
 
     /// Tranche index of the set pool's lock.
@@ -285,6 +306,8 @@ pub enum PoolKind {
 /// Errors detected while a lock is held; raised only after the locks are released.
 pub enum KvError {
     WrongType,
+    /// The region of this structure type has no free block.
+    RegionFull(RegionKind),
     NotInteger,
     Overflow,
     /// The element pool of this container type has no free node.
@@ -310,6 +333,11 @@ impl KvError {
                 ERRCODE_WRONG_OBJECT_TYPE,
                 "pg_kv: WRONGTYPE operation against a key holding the wrong kind of value",
                 None,
+            ),
+            KvError::RegionFull(r) => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!("pg_kv: the {} region is full ({} structures)", r.name(), crate::kv().region(r).g.blocks),
+                Some(&format!("Raise {} (requires a restart) or delete structures of this type.", r.guc())),
             ),
             KvError::NotInteger => raise(ERRCODE_INVALID_TEXT_REPRESENTATION, "pg_kv: value is not an integer", None),
             KvError::Overflow => raise(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "pg_kv: increment would overflow", None),
@@ -386,6 +414,8 @@ pub struct Kv {
     pub hpool: Pool,
     /// Set element pool.
     pub spool: Pool,
+    /// Fixed-size block regions, indexed by `RegionKind`.
+    pub regions: [Region; N_REGIONS],
     pub(crate) locks: *mut pg_sys::LWLockPadded,
 }
 
@@ -401,6 +431,7 @@ impl Kv {
             zpool: Pool::attach(g.zpool, base, g.zpool_lock()),
             hpool: Pool::attach(g.hpool, base, g.hpool_lock()),
             spool: Pool::attach(g.spool, base, g.spool_lock()),
+            regions: std::array::from_fn(|r| Region::attach(g.regions[r], base, g.region_lock(RegionKind::ALL[r]))),
             locks,
         };
         if fresh {
@@ -421,6 +452,9 @@ impl Kv {
             kv.zpool.init();
             kv.hpool.init();
             kv.spool.init();
+            for r in &kv.regions {
+                r.init();
+            }
         }
         kv.seed = (*kv.hdr).hash_seed;
         kv
@@ -476,6 +510,16 @@ impl Kv {
 
     pub fn set_lock(&self, exclusive: bool) -> LockGuard {
         self.lock_n(self.spool.lock, exclusive)
+    }
+
+    pub fn region(&self, r: RegionKind) -> &Region {
+        &self.regions[r.index()]
+    }
+
+    /// A region's lock: it guards the region's free list only; block contents
+    /// are guarded by the owning key's shard lock.
+    pub fn region_lock(&self, r: RegionKind, exclusive: bool) -> LockGuard {
+        self.lock_n(self.region(r).lock, exclusive)
     }
 
     pub fn check_sizes(&self, key: &[u8], val: Option<&[u8]>) {
@@ -587,7 +631,13 @@ impl Kv {
                 self.write_val_as(s, lv);
             }
             KIND_LOCK => (*self.shard(shard)).locks -= 1,
-            _ => {}
+            kind => {
+                if let Some(r) = RegionKind::of_kind(kind) {
+                    let br: BlockRef = self.read_val_as(s);
+                    let _r = self.region_lock(r, true);
+                    self.region(r).free(br.block);
+                }
+            }
         }
         (*s).kind = KIND_STRING;
     }
