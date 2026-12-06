@@ -1,0 +1,65 @@
+ Container pg_kv-p-pg-1  Recreate
+ Container pg_kv-p-pg-1  Recreated
+ Container pg_kv-p-pg-1  Starting
+ Container pg_kv-p-pg-1  Started
+
+== server: PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)
+
+== functional: strings
+psql:/test/smoke.sql:7: NOTICE:  extension "pg_kv" does not exist, skipping
+ smoke OK
+
+== functional: rate limiting
+ rate_limit OK
+
+== functional: sorted sets
+psql:/test/zset.sql:167: NOTICE:  ranks and scores of 4486 members match the SQL ground truth
+ zset OK
+
+== functional: conditional set and locks
+ locks OK
+
+== stress: strings + locks + sorted sets mixed (32 clients, 20 s), kv.verify() running concurrently
+concurrent verify runs: 15 ok, 0 failed
+number of failed transactions: 0 (0.000%)
+tps = 24494.328540 (without initial connection time)
+verify: 8657 live entries, invariants OK
+
+== rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)
+number of failed transactions: 0 (0.000%)
+tps = 28402.539362 (without initial connection time)
+allowed calls: 1000
+
+== locks are mutually exclusive under concurrency (32 clients, 10 s, 4 locks)
+number of failed transactions: 0 (0.000%)
+tps = 24430.128237 (without initial connection time)
+lock acquisitions: 157761, violations: 0
+verify: 7022 live entries, invariants OK
+
+== sweeper reclaims every expired entry while writers race with it (16 clients, 5 s)
+number of failed transactions: 0 (0.000%)
+tps = 25317.190198 (without initial connection time)
+entries left after the sweeper: 0
+verify: 0 live entries, invariants OK
+
+== text that is not valid UTF-8 is refused on write and never stored
+NOTICE:  database "kv_ascii" does not exist, skipping
+ encoding OK
+
+== small limits: pool exhaustion, eviction under load
+ limits OK
+number of failed transactions: 0 (0.000%)
+tps = 24451.873312 (without initial connection time)
+verify: 603 live entries, invariants OK
+stats: (603,1024,4279,40636,113107,48559,60378,9,200,947184,0,0,128,2)
+
+== image preloads pg_kv with its default command (as Testcontainers and Kubernetes run it)
+CREATE EXTENSION
+shared_preload_libraries = pg_kv, kv.preloaded() = true
+
+== CREATE EXTENSION is refused when pg_kv is not preloaded
+NOTICE:  refused as expected: pg_kv must be loaded through shared_preload_libraries
+DO
+pg_kv installed: false
+
+== all tests passed

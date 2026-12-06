@@ -1,0 +1,17 @@
+#19 2.848 running 15 tests
+#19 2.848 test tests::pg_element_pool_full_is_a_clean_error ...        Using PgConfig("pg18") and `pg_config` from /usr/lib/postgresql/18/bin/pg_config
+#19 12.48 test tests::pg_element_pool_nodes_are_freed_when_a_sorted_set_is_evicted ... ok
+#19 12.51 test tests::pg_element_pool_reclaims_nodes_on_every_removal_path ... ok
+#19 12.53 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ... ok
+#19 12.59 test tests::pg_force_unlock_breaks_any_lock ... ok
+#19 12.60 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#19 12.67 test tests::pg_lock_argument_validation ... ok
+#19 12.68 test tests::pg_lock_functions_reject_other_kinds ... ok
+#19 12.69 test tests::pg_lock_is_not_transactional ... ok
+#19 12.71 test tests::pg_lock_lifecycle ... ok
+#19 12.72 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#19 12.76 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#19 12.77 test tests::pg_set_nx_and_set_xx ... ok
+#19 12.78 test tests::pg_set_nx_on_expired_key ... ok
+#19 12.85 test tests::pg_stats_report_locks ... ok
+#19 12.86 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.01s

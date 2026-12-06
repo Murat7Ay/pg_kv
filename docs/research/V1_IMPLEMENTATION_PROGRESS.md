@@ -16,8 +16,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 0 research docs | `docs/v1-research` | yes | n/a | n/a | n/a | yes | yes (PR #2) | no |
 | 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e; results accepted 2026-12-06) | yes | **no** (awaiting authorization) | no |
 | H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | yes | yes | yes (dea4bc3) | yes | **no** (awaiting authorization) | no |
-| P element pool | `refactor/element-pool` | in progress | | | | | | |
-| 2 Hash | — | no | | | | | | |
+| P element pool | `refactor/element-pool` | yes | yes | yes | yes (30e29c3) | yes | **no** (awaiting authorization) | no | | | | | | |
+| 2 Hash | `feat/hash-data-type` | in progress | | | | | | |
 | 3 Set | — | no | | | | | | |
 | 4 bytea/jsonb | — | no (D4 approved) | | | | | | |
 | 5 observability | — | no | | | | | | |
@@ -79,6 +79,34 @@ UTF-8 finding: invalid text never reaches the store; pgrx refuses it while
 decoding arguments, with SQLSTATE `XX000` (generic). A cleaner `22021` on
 write would need byte-level argument handling in every function; recorded as
 debt below.
+
+### P element pool, commit 30e29c3 — `./ci/local.sh 15 16 17 18`, 2026-12-06
+
+Evidence: [`evidence/20261206-233244-30e29c3/`](evidence/20261206-233244-30e29c3/)
+(saved with `ci/save-evidence.sh`).
+
+| Major | Server | SQL suite | `#[pg_test]` | Concurrent `kv.verify()` during stress (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | Build warnings |
+|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 15/15 | 11 / 0 | 74 112 / 0 | 1000 | 0 | 0 |
+| 16 | 16.16 | pass | 15/15 | 14 / 0 | 83 532 / 0 | 1000 | 0 | 0 |
+| 17 | 17.12 | pass | 15/15 | 14 / 0 | 101 055 / 0 | 1000 | 0 | 0 |
+| 18 | 18.7 | pass | 15/15 | 15 / 0 | 157 761 / 0 | 1000 | 0 | 0 |
+
+All `#[pg_test]` runs executed in this build (no cache hits). All pgbench
+runs: 0 failed transactions. The memory-formula check passed unchanged on
+every major (node size and layout are identical to before the refactor).
+
+Pool review (requested before building on it):
+- Allocation and reclamation: one free list per pool; `NodeHead::free_next`
+  doubles as the in-use marker, so a double free or an oversized element is
+  refused instead of corrupting the list or overrunning the node.
+- Accounting: `used` per pool; `kv.verify()` checks free + used = nodes, the
+  index holds exactly the nodes in use, and (with ≤ 150 shards, holding every
+  shard lock) that container counts sum to pool usage with unique owner ids.
+- Tests: reclamation on zrem/del/set/expiry/eviction, clean `54000` on a full
+  pool, verify under concurrent load.
+- Known limit: one LWLock per pool (no striping). Measured contention is
+  deferred to the benchmark work (T2); striping would change only `pool.rs`.
 
 ## Technical debt
 

@@ -1,0 +1,17 @@
+#19 8.394 running 15 tests
+#19 8.394 test tests::pg_element_pool_full_is_a_clean_error ...      Running unittests src/lib.rs (/home/tester/target/debug/build/pg_kv/ec6ac0ae189c96a4/out/pg_kv-ec6ac0ae189c96a4)
+#19 21.79 test tests::pg_element_pool_nodes_are_freed_when_a_sorted_set_is_evicted ... ok
+#19 21.83 test tests::pg_element_pool_reclaims_nodes_on_every_removal_path ... ok
+#19 21.85 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ... ok
+#19 21.92 test tests::pg_force_unlock_breaks_any_lock ... ok
+#19 21.93 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#19 22.00 test tests::pg_lock_argument_validation ... ok
+#19 22.02 test tests::pg_lock_functions_reject_other_kinds ... ok
+#19 22.03 test tests::pg_lock_is_not_transactional ... ok
+#19 22.04 test tests::pg_lock_lifecycle ... ok
+#19 22.05 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#19 22.09 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#19 22.11 test tests::pg_set_nx_and_set_xx ... ok
+#19 22.12 test tests::pg_set_nx_on_expired_key ... ok
+#19 22.18 test tests::pg_stats_report_locks ... ok
+#19 22.19 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.80s
