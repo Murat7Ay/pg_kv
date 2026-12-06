@@ -138,7 +138,7 @@ lock), eviction (skips locks) and other writers (refused) cannot break exclusion
   is a plain boolean, and NX+XX together cannot even be expressed. Redis users map
   `SET k v NX` → `kv.set_nx(k, v)` directly. The cost is two more function names.
 
-Recommendation: keep `kv.set_nx` / `kv.set_xx`.
+Recommendation: keep `kv.set_nx` / `kv.set_xx`. **Approved as the final API.**
 
 **`interval` vs `ttl_ms bigint` for lock TTLs.** Every existing TTL parameter
 (`kv.set`, `kv.expire`, `kv.rate_limit`'s `per`) is an `interval`, and `kv.ttl`
@@ -154,7 +154,7 @@ returns milliseconds, like Redis `PTTL`. Choosing `interval` for locks:
 A `bigint` overload (`kv.lock(text, text, bigint)`) would make an untyped literal
 ambiguous (`kv.lock('k', 't', '30000')` matches both). An integer literal would
 silently mean ms in one function and nothing in the others. Recommendation: keep
-`interval` only.
+`interval` only. **Approved as the final API.**
 
 ### H1 — Clock, sweeper, hash hardening (no API change)
 - TTL and `last_access` from `clock_gettime(CLOCK_MONOTONIC)`; `kv.ttl` math is
@@ -215,8 +215,8 @@ decision D6. Bloom/Cuckoo/CMS/Top-K: fixed region allocation per structure, size
 
 | # | Decision | Recommendation | Status |
 |---|---|---|---|
-| D1 | NX/XX API shape | Separate `kv.set_nx` / `kv.set_xx`; `kv.set` unchanged (trade-offs in §3 PR 1) | Recommended, awaiting approval |
-| D1b | Lock TTL type | `interval`, like `kv.set` / `kv.expire` (roadmap said `ttl_ms`) | Recommended, awaiting approval |
+| D1 | NX/XX API shape | Separate `kv.set_nx` / `kv.set_xx`; `kv.set` unchanged (trade-offs in §3 PR 1) | **Approved** (2026-12-06) |
+| D1b | Lock TTL type | `interval`, like `kv.set` / `kv.expire` (roadmap said `ttl_ms`) | **Approved** (2026-12-06) |
 | D1c | Lock protection | Separate kind; ordinary writes refuse live locks (`55006`); never evicted; per-shard quota so ordinary writes never fail | Implemented in PR 1 |
 | D2 | Pool locking | Striped pools, one partition per stripe | Decide in PR P |
 | D3 | Hash/Set pool shared or separate per type | Separate instances, separate GUCs | Decide in PR P |
