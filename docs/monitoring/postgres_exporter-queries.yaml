@@ -13,7 +13,7 @@ pg_kv:
            sweeper_runs, lock_rejections, locks, locks_fullest_shard,
            lock_capacity_per_shard, zset_members, zset_capacity, hash_fields,
            hash_capacity, set_members, set_capacity, memory_used, memory_total,
-           hyperloglogs, hyperloglog_capacity
+           hyperloglogs, hyperloglog_capacity, bloom_filters, bloom_filter_capacity
     FROM kv.stats()
   metrics:
     - entries:                 {usage: GAUGE,   description: "Live keys (all kinds)"}
@@ -38,6 +38,8 @@ pg_kv:
     - memory_total:            {usage: GAUGE,   description: "Bytes of shared memory reserved by pg_kv"}
     - hyperloglogs:            {usage: GAUGE,   description: "HyperLogLog structures in use"}
     - hyperloglog_capacity:    {usage: GAUGE,   description: "HyperLogLog region size (pg_kv.max_hyperloglogs; 0 = off)"}
+    - bloom_filters:           {usage: GAUGE,   description: "Bloom filters in use"}
+    - bloom_filter_capacity:   {usage: GAUGE,   description: "Bloom region size (pg_kv.max_bloom_filters; 0 = off)"}
 
 pg_kv_type:
   query: "SELECT kind, keys, elements, memory_bytes FROM kv.stats_by_type()"

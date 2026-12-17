@@ -610,3 +610,93 @@ fn hll_region_exhaustion_and_eviction() {
     Spi::run("SELECT kv.del('tg:k' || i) FROM generate_series(1, 4000) i").unwrap();
     assert_eq!(hll_used(), base);
 }
+
+fn bloom_used() -> i64 {
+    one::<i64>("SELECT bloom_filters FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn bloom_basics_and_errors() {
+    let base = bloom_used();
+    // 4096-byte blocks here: 1 000 items at 1 % fit (1 199 bytes), 10 000 do not.
+    Spi::run("SELECT kv.bf_reserve('tb:a', 0.01, 1000)").unwrap();
+    raises("kv.bf_reserve('tb:a', 0.01, 10)", "duplicate_object");
+    raises("kv.bf_reserve('tb:big', 0.01, 10000)", "program_limit_exceeded");
+    raises("kv.bf_reserve('tb:bad', 0, 10)", "invalid_parameter_value");
+    raises("kv.bf_reserve('tb:bad', 1, 10)", "invalid_parameter_value");
+    raises("kv.bf_reserve('tb:bad', 0.01, 0)", "invalid_parameter_value");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tb:big')"), Some(-2));
+    yes("SELECT kv.bf_add('tb:a', 'x')");
+    no("SELECT kv.bf_add('tb:a', 'x')");
+    yes("SELECT kv.bf_exists('tb:a', 'x')");
+    no("SELECT kv.bf_exists('tb:missing', 'x')");
+    yes("SELECT kv.bf_madd('tb:a', 'y', 'x', 'z') = ARRAY[true, false, true]");
+    yes("SELECT kv.bf_mexists('tb:a', 'x', 'y', 'nope') = ARRAY[true, true, false]");
+    yes("SELECT kv.bf_mexists('tb:missing', 'x', 'y') = ARRAY[false, false]");
+    assert_eq!(one::<i64>("SELECT kv.bf_card('tb:a')"), Some(3));
+    yes("SELECT capacity = 1000 AND items = 3 AND error_rate = 0.01 AND hashes = 7 AND size_bytes = 4096 \
+         FROM kv.bf_info('tb:a')");
+    assert_eq!(one::<i64>("SELECT count(*) FROM kv.bf_info('tb:missing')"), Some(0));
+    raises("kv.bf_madd('tb:a', 'q', NULL)", "null_value_not_allowed");
+    // Default filter on first add: 1 % error, as many items as a block holds.
+    yes("SELECT kv.bf_add('tb:auto', 'x')");
+    yes("SELECT capacity > 3000 AND error_rate = 0.01 FROM kv.bf_info('tb:auto')");
+    Spi::run("SELECT kv.set('tb:str', 'v')").unwrap();
+    raises("kv.bf_add('tb:str', 'x')", "wrong_object_type");
+    raises("kv.bf_exists('tb:str', 'x')", "wrong_object_type");
+    raises("kv.bf_reserve('tb:str', 0.01, 10)", "duplicate_object");
+    raises("kv.pfcount('tb:a')", "wrong_object_type");
+    raises("kv.get('tb:a')", "wrong_object_type");
+    assert_eq!(bloom_used(), base + 2);
+    verify();
+
+    // At capacity: a new item is refused, known items still answer, nothing changes.
+    Spi::run("SELECT kv.bf_reserve('tb:small', 0.01, 50)").unwrap();
+    Spi::run("SELECT kv.bf_add('tb:small', 'i' || i) FROM generate_series(1, 200) i WHERE kv.bf_card('tb:small') < 50")
+        .unwrap();
+    assert_eq!(one::<i64>("SELECT kv.bf_card('tb:small')"), Some(50));
+    let fresh = one::<String>(
+        "SELECT 'n' || i FROM generate_series(1, 100000) i WHERE NOT kv.bf_exists('tb:small', 'n' || i) LIMIT 1",
+    )
+    .unwrap_or_default();
+    raises(&format!("kv.bf_add('tb:small', '{fresh}')"), "program_limit_exceeded");
+    no(&format!("SELECT kv.bf_exists('tb:small', '{fresh}')"));
+    no("SELECT kv.bf_add('tb:small', 'i1')");
+    // A madd that creates a filter and fails removes it again.
+    assert_eq!(one::<i64>("SELECT kv.bf_card('tb:small')"), Some(50));
+    verify();
+
+    for k in ["tb:a", "tb:auto", "tb:str", "tb:small"] {
+        yes(&format!("SELECT kv.del('{k}')"));
+    }
+    assert_eq!(bloom_used(), base);
+    verify();
+}
+
+#[pg_test]
+fn bloom_region_exhaustion_and_reclamation() {
+    let base = bloom_used();
+    let free = 4 - base;
+    Spi::run(&format!("SELECT kv.bf_add('tc:' || i, 'x') FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.bf_add('tc:new', 'x')", "program_limit_exceeded");
+    raises("kv.bf_reserve('tc:new', 0.01, 10)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tc:new')"), Some(-2));
+    assert_eq!(
+        one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.bf_exists('tc:' || i, 'x')")),
+        Some(free),
+        "no live filter was evicted or overwritten"
+    );
+    // set over, expiry and del all return the block.
+    Spi::run("SELECT kv.set('tc:1', 'plain')").unwrap();
+    yes("SELECT kv.bf_add('tc:new', 'x')");
+    yes("SELECT kv.expire('tc:new', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    no("SELECT kv.bf_exists('tc:new', 'x')");
+    Spi::run("SELECT kv.bf_reserve('tc:new', 0.001, 100)").unwrap();
+    yes("SELECT error_rate = 0.001 AND items = 0 FROM kv.bf_info('tc:new')");
+    assert_eq!(bloom_used(), 4);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tc:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    yes("SELECT kv.del('tc:new')");
+    assert_eq!(bloom_used(), base);
+}

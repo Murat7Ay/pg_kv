@@ -190,7 +190,7 @@ Members come from one pool shared by every set, `pg_kv.max_set_members` members 
 
 ### Probabilistic structures
 
-HyperLogLog is available now. Bloom and Cuckoo filters, Count-Min, Top-K and bitmaps follow the same model:
+HyperLogLog and Bloom filters are available now. Cuckoo filters, Count-Min, Top-K and bitmaps follow the same model:
 - Each type has its own preallocated region of fixed-size blocks and its own capacity setting.
 - **All of them are off by default** (capacity 0). To enable one, set its capacity and restart PostgreSQL.
 - While a type is off, its functions fail with `55000` and a hint naming the setting.
@@ -215,6 +215,31 @@ SELECT kv.pfmerge('visitors:week', 'visitors:2026-12-06', 'visitors:2026-12-07')
 - **Multiple keys:** `kv.pfcount` and `kv.pfmerge` read each source key under its own shard lock, one after another, not as one atomic snapshot (Redis is single-threaded, so its reads are atomic). Missing keys count as empty.
 - **Errors:** a `NULL` element, or a `NULL` key among `kv.pfcount`'s keys or `kv.pfmerge`'s sources, fails with `22004`. (A `NULL` first argument returns `NULL`, as for every pg_kv function.) A full region fails with `54000`, and nothing is created.
 
+#### Bloom filters (membership with false positives)
+
+```sql
+-- postgresql.conf: pg_kv.max_bloom_filters = 100   (16 KB each by default; restart)
+SELECT kv.bf_reserve('seen:emails', 0.001, 5000);   -- 5 000 items at 0.1 % false positives
+SELECT kv.bf_add('seen:emails', 'a@example.com');   -- true if it was not in the filter yet
+SELECT kv.bf_exists('seen:emails', 'a@example.com'); -- true; never a false negative
+SELECT kv.bf_madd('seen:emails', 'b@example.com', 'c@example.com');  -- {t,t}
+SELECT kv.bf_mexists('seen:emails', 'b@example.com', 'z@example.com'); -- {t,f}
+SELECT kv.bf_card('seen:emails');                   -- items added
+SELECT * FROM kv.bf_info('seen:emails');            -- capacity, items, error_rate, hashes, bits, size_bytes
+```
+
+- **Sizing:** `kv.bf_reserve(key, error_rate, capacity)` sizes the filter with the standard formulas: `bits = -capacity × ln(error_rate) / ln(2)²` and `hashes = round(bits / capacity × ln 2)`.
+  - It fails with `42710` when the key exists (of any kind). It fails with `22023` for an `error_rate` outside (0, 1) or a capacity below 1.
+  - If the filter needs more than `pg_kv.bloom_filter_bytes` (default 16 384), it fails with `54000`. The hint says the largest capacity that fits at that error rate.
+  - At 1 % error a 16 KB block holds about 13 600 items, at 0.1 % about 9 000.
+- **Default filter:** `kv.bf_add` / `kv.bf_madd` on a missing key create a filter at 1 % error, with the largest capacity a block holds.
+- **No scaling** (Redis' `NONSCALING`): a filter never grows. Once it holds `capacity` items, adding a new item fails with `54000` and changes nothing, so the configured error rate holds.
+  - An item that already tests present still returns `false`.
+  - `kv.bf_madd` adds in order. The items before the one that hit the capacity stay added. If the call itself created the filter, the filter is removed again.
+- **`bf_card`:** counts each item once. An item that already tested present when it was added (a false positive) is not counted.
+- **Hashing:** a 128-bit SipHash-1-3 with a fixed key, with double hashing for the bit positions, so filters behave identically on every server.
+- **Capacity:** `pg_kv.max_bloom_filters` filters (default 0, off), each `pg_kv.bloom_filter_bytes`, reserved at server start.
+
 ### Binary and JSON values
 
 ```sql
@@ -232,7 +257,7 @@ SELECT kv.get_jsonb('cfg') ->> 'retries';        -- '3': jsonb operators work on
 
 ### Value kinds
 
-A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set, a HyperLogLog or a lock:
+A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set, a HyperLogLog, a Bloom filter or a lock:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
 - `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
@@ -264,9 +289,9 @@ builder.Services.AddRateLimiter(o => o
   - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B + 4/3 × 4 B)`, about 12 MB with the defaults.
   - Hash field pool: `max_hash_fields × (max_hash_field_bytes + max_hash_value_bytes + 32 B + 4/3 × 4 B)`, about 18 MB with the defaults.
   - Set member pool: `max_set_members × (max_set_member_bytes + 32 B + 4/3 × 4 B)`, about 10 MB with the defaults.
-  - Probabilistic structures: one region per type, `capacity × (block size + 4 B)`. HyperLogLog blocks are 12 288 B. Every region is 0 B by default.
+  - Probabilistic structures: one region per type, `capacity × (block size + 4 B)`. HyperLogLog blocks are 12 288 B, Bloom blocks `pg_kv.bloom_filter_bytes` (rounded up to 8). Every region is 0 B by default.
   - Each pool and region is preallocated whole at server start and never grows. Setting a pool's size GUC to 0 disables that type and gives back its memory, but like every pg_kv setting it takes effect only after a restart.
-  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 4` LWLocks (128 B each) from PostgreSQL's lock array: one per shard, one per element pool and one per probabilistic region. A region's lock guards only its free list. A structure's contents are guarded by its key's shard lock.
+  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 5` LWLocks (128 B each) from PostgreSQL's lock array: one per shard, one per element pool and one per probabilistic region. A region's lock guards only its free list. A structure's contents are guarded by its key's shard lock.
 - **Sharding:** the key table is split into `pg_kv.shards` shards (default 64), each with its own LWLock. Reads take a shared lock and writes an exclusive one, on that shard only.
 - **Hash table per shard:** open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each shard stays at most about 75% full.
 - **Hashing:** keys and sorted-set members are hashed with SipHash-1-3, keyed with a random seed drawn at server start. Clients cannot precompute keys that collide into one shard or probe run (hash flooding).
@@ -321,6 +346,8 @@ Then, in either case:
 | `pg_kv.max_set_members` | 100000 | total set members across all sets (0 disables sets); `kv.sadd` of a new member fails with `54000` when the pool is full |
 | `pg_kv.max_set_member_bytes` | 64 | max set member size (1–65535) |
 | `pg_kv.max_hyperloglogs` | 0 (off) | HyperLogLog structures (0–1 048 576), 12 KB each, reserved at start; creating one fails with `54000` when all are in use |
+| `pg_kv.max_bloom_filters` | 0 (off) | Bloom filters (0–1 048 576), one block each, reserved at start; creating one fails with `54000` when all are in use |
+| `pg_kv.bloom_filter_bytes` | 16384 | size of every Bloom block, header (40 B) included (64–64 MiB); the largest filter `kv.bf_reserve` can create |
 | `pg_kv.lock_shard_percent` | 50 | share of each shard's capacity that locks may take (1–90); `kv.lock` fails with `54000` beyond it |
 
 ## Semantics: read this before using it
@@ -355,6 +382,7 @@ SELECT kv.stats_reset();           -- owner-only: zero the counters
 | `memory_used` | gauge | bytes held by live data: occupied slots, pool nodes and region blocks |
 | `memory_total`, `shmem_bytes` | gauge | bytes of shared memory reserved by pg_kv |
 | `hyperloglogs` / `hyperloglog_capacity` | gauge | HyperLogLog blocks in use / region size (`pg_kv.max_hyperloglogs`) |
+| `bloom_filters` / `bloom_filter_capacity` | gauge | Bloom blocks in use / region size (`pg_kv.max_bloom_filters`) |
 | `stats_reset` | timestamptz | when the counters were last reset (server start or `kv.stats_reset()`) |
 
 `kv.stats()` reads per-shard counters under shared locks and is cheap. `kv.stats_by_type()` scans every slot, O(`pg_kv.max_entries`), so poll it at monitoring intervals, not per request.
@@ -384,13 +412,14 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 | SQLSTATE | Condition | When |
 |---|---|---|
 | `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, hash, bytea or jsonb key, `kv.zadd`, `kv.hset` or `kv.sadd` on a string, `kv.unlock` on a string |
-| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; probabilistic region full (new structure); the key's shard is at its lock quota (`kv.lock`) |
+| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; probabilistic region full (new structure); Bloom filter at its capacity, or a reservation larger than `pg_kv.bloom_filter_bytes`; the key's shard is at its lock quota (`kv.lock`) |
 | `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |
 | `22003` | `numeric_value_out_of_range` | `kv.incr` overflow |
-| `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; a type disabled by its capacity setting (sorted sets, hashes, sets, HyperLogLog) |
-| `22004` | `null_value_not_allowed` | a `NULL` element in `kv.pfadd`, or a `NULL` key among `kv.pfcount`'s keys or `kv.pfmerge`'s sources |
+| `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; a type disabled by its capacity setting (sorted sets, hashes, sets, HyperLogLog, Bloom filters) |
+| `42710` | `duplicate_object` | `kv.bf_reserve` on a key that already exists |
+| `22004` | `null_value_not_allowed` | a `NULL` element in `kv.pfadd`, `kv.bf_madd` or `kv.bf_mexists`, or a `NULL` key among `kv.pfcount`'s keys or `kv.pfmerge`'s sources |
 | `XX001` | `data_corrupted` | `kv.verify()` found an inconsistency |
 
 ## Tests
@@ -420,10 +449,10 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
   - shard counters match the slots;
   - every key is reachable;
   - every sorted set is a well-formed treap whose members are all indexed;
-  - every probabilistic structure's block is in use, owned by exactly one key and well formed (HyperLogLog registers hold possible ranks);
+  - every probabilistic structure's block is in use, owned by exactly one key and well formed (HyperLogLog registers hold possible ranks; a Bloom filter's header is consistent and no bit is set past its array);
   - each element pool's free list, index and usage count agree;
   - the containers' element counts add up to each pool's usage, and no two containers share an id, so no element is orphaned or shared (with up to 150 shards; above that, a backend cannot hold every shard lock at once, and `kv.verify()` says in a NOTICE that it skipped this cross-check).
-- **HyperLogLog under concurrency:** 32 clients add random elements of 1..5000 to one HyperLogLog. Its estimate, and its union with a HyperLogLog built sequentially from 1..5000, must equal that sequential one's exactly, so no register update was lost. `hll.sql` checks accuracy at cardinalities from 10 to 100 000, unions, merges, TTLs and every error.
+- **HyperLogLog under concurrency:** 32 clients add random elements of 1..5000 to one HyperLogLog. Its estimate, and its union with a HyperLogLog built sequentially from 1..5000, must equal that sequential one's exactly, so no register update was lost. 32 clients add random items of 1..5000 to one Bloom filter; afterwards every item must test present (no false negative) and the item count must be 4 900–5 000. `hll.sql` checks accuracy at cardinalities from 10 to 100 000, unions, merges, TTLs and every error. `bloom.sql` checks sizing, the false-positive rate, capacity refusal and every error.
 - **Rate-limit exactness:** 16 clients hit one bucket and must get exactly its capacity.
 - **Lock exclusivity:** 32 clients compete for 4 locks; while holding one, each bumps a holder counter that must read exactly 1, and tries foreign-token unlock and extend, which must fail.
 - **Tiny-limits server** (1024 keys, 200 sorted-set members) covers:
@@ -431,7 +460,7 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
   - the per-shard lock quota: no lock is evicted, `kv.lock` fails with `54000`, ordinary keys still fit, and expired locks are reclaimed to make room;
   - reuse of freed nodes;
   - eviction freeing sorted-set members;
-  - a full HyperLogLog region (4 structures): `54000`, nothing created, nothing evicted, freed blocks reused;
+  - full HyperLogLog (4) and Bloom (3) regions: `54000`, nothing created, nothing evicted, freed blocks reused; an oversized Bloom reservation is refused;
   - the same stress run under constant eviction.
 - **Installation checks:**
   - the image preloads pg_kv with its default command;

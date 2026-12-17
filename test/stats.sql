@@ -23,7 +23,7 @@ BEGIN
   ASSERT (SELECT keys || '/' || elements FROM kv.stats_by_type() WHERE kind = 'set') = '1/3';
   ASSERT (SELECT string_agg(kind || '=' || keys, ',' ORDER BY kind) FROM kv.stats_by_type()
           WHERE kind IN ('bytea', 'jsonb', 'lock', 'rate_limit')) = 'bytea=1,jsonb=1,lock=1,rate_limit=1';
-  ASSERT (SELECT count(*) FROM kv.stats_by_type()) = 9, 'every kind is listed';
+  ASSERT (SELECT count(*) FROM kv.stats_by_type()) = 10, 'every kind is listed';
   ASSERT (SELECT sum(elements) FROM kv.stats_by_type()) = st.zset_members + st.hash_fields + st.set_members,
          'elements by type add up to pool usage';
   ASSERT (SELECT sum(memory_bytes) FROM kv.stats_by_type()) = st.memory_used, 'memory by type adds up to memory_used';
@@ -35,7 +35,7 @@ BEGIN
           sweeper_runs, lock_rejections, locks, locks_fullest_shard,
           lock_capacity_per_shard, zset_members, zset_capacity, hash_fields,
           hash_capacity, set_members, set_capacity, memory_used, memory_total,
-          hyperloglogs, hyperloglog_capacity
+          hyperloglogs, hyperloglog_capacity, bloom_filters, bloom_filter_capacity
   FROM kv.stats();
   PERFORM kind, keys, elements, memory_bytes FROM kv.stats_by_type();
   -- counters move

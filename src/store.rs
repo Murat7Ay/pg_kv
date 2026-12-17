@@ -18,7 +18,7 @@ use crate::list::{self, LNode, ListVal};
 use crate::region::{BlockRef, Region, RegionGeom, RegionKind, N_REGIONS};
 use crate::zset::ZNode;
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0006;
+pub const MAGIC: u64 = 0x7067_6b76_0000_0007;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 /// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
@@ -49,7 +49,9 @@ pub const KIND_BYTES: u32 = 6;
 pub const KIND_JSON: u32 = 7;
 /// A HyperLogLog (`kv.pfadd`): the value is a `BlockRef` into the HLL region.
 pub const KIND_HLL: u32 = 8;
-pub const KIND_MAX: u32 = KIND_HLL;
+/// A Bloom filter (`kv.bf_add`): a `BlockRef` into the Bloom region.
+pub const KIND_BLOOM: u32 = 9;
+pub const KIND_MAX: u32 = KIND_BLOOM;
 
 #[repr(C)]
 pub struct Header {
@@ -308,6 +310,10 @@ pub enum KvError {
     WrongType,
     /// The region of this structure type has no free block.
     RegionFull(RegionKind),
+    /// A reservation (`kv.bf_reserve`, ...) for a key that already exists.
+    KeyExists,
+    /// A non-scaling structure already holds the items it was sized for.
+    AtCapacity(RegionKind, u64),
     NotInteger,
     Overflow,
     /// The element pool of this container type has no free node.
@@ -338,6 +344,16 @@ impl KvError {
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 format!("pg_kv: the {} region is full ({} structures)", r.name(), crate::kv().region(r).g.blocks),
                 Some(&format!("Raise {} (requires a restart) or delete structures of this type.", r.guc())),
+            ),
+            KvError::KeyExists => raise(
+                ERRCODE_DUPLICATE_OBJECT,
+                "pg_kv: key already exists",
+                Some("Delete the key first, or add to the existing structure."),
+            ),
+            KvError::AtCapacity(r, cap) => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!("pg_kv: the {} is full: it holds the {cap} items it was reserved for", r.name()),
+                Some("Reserve a larger one under a new key; filters do not grow, so their error rate stays as configured."),
             ),
             KvError::NotInteger => raise(ERRCODE_INVALID_TEXT_REPRESENTATION, "pg_kv: value is not an integer", None),
             KvError::Overflow => raise(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "pg_kv: increment would overflow", None),

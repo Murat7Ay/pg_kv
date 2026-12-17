@@ -8,6 +8,7 @@
 //! Besides strings and counters, keys can hold token buckets (`kv.rate_limit`)
 //! and sorted sets (`kv.zadd`, `kv.zrank`, ...). See `store.rs` for the layout.
 
+mod bloom;
 mod bucket;
 mod hash;
 mod hll;
@@ -33,7 +34,7 @@ use pool::Pool;
 use region::{BlockRef, RegionKind, N_REGIONS};
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_BYTES, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_BLOOM, KIND_BYTES, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -56,6 +57,8 @@ static MAX_SET_MEMBER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 // Probabilistic structures (decision D8): each type has its own region, off
 // (0) by default; a restart is needed to change its size.
 static MAX_HYPERLOGLOGS: GucSetting<i32> = GucSetting::<i32>::new(0);
+static MAX_BLOOM_FILTERS: GucSetting<i32> = GucSetting::<i32>::new(0);
+static BLOOM_FILTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(16384);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -75,7 +78,7 @@ fn geometry() -> Geometry {
         hash_value_max: MAX_HASH_VALUE_BYTES.get(),
         set_members: MAX_SET_MEMBERS.get(),
         set_member_max: MAX_SET_MEMBER_BYTES.get(),
-        regions: [(MAX_HYPERLOGLOGS.get(), hll::BYTES)],
+        regions: [(MAX_HYPERLOGLOGS.get(), hll::BYTES), (MAX_BLOOM_FILTERS.get(), BLOOM_FILTER_BYTES.get() as usize)],
     })
 }
 
@@ -435,7 +438,8 @@ fn block_read<R>(key: &str, r: RegionKind, f: impl FnOnce(&[u8]) -> Result<R, Kv
 /// Runs `f(block, created)` on the structure of type `r` stored under `key`,
 /// with the key's shard lock held exclusively. With `create`, a missing or
 /// expired key first gets a new zeroed block, initialized by `create`; without
-/// it, `f` is not called and the result is None. A full region is 54000: no
+/// it, `f` is not called and the result is None. With `reserve`, a live key
+/// of any kind is `KeyExists` (42710). A full region is 54000: no
 /// live structure is evicted or overwritten to make room. If `f` fails on a
 /// structure created by this call, the key is removed again. Errors are raised
 /// after the lock is released.
@@ -443,6 +447,7 @@ fn block_write<R>(
     key: &str,
     r: RegionKind,
     create: Option<&dyn Fn(&mut [u8])>,
+    reserve: bool,
     f: impl FnOnce(&mut [u8], bool) -> Result<R, KvError>,
 ) -> Option<R> {
     let kv = kv();
@@ -463,7 +468,9 @@ fn block_write<R>(
             let found = kv.find(shard, hash, key);
             let slot = match found {
                 Some(i) if !is_expired(kv.slot(shard, i), now) => {
-                    if (*kv.slot(shard, i)).kind != r.kind() {
+                    if reserve {
+                        Err(KvError::KeyExists)
+                    } else if (*kv.slot(shard, i)).kind != r.kind() {
                         Err(KvError::WrongType)
                     } else {
                         Ok(Some((i, false)))
@@ -553,6 +560,55 @@ fn null_argument(what: &str) -> ! {
     raise(ERRCODE_NULL_VALUE_NOT_ALLOWED, format!("pg_kv: {what} must not be NULL"), None)
 }
 
+/// Validates `kv.bf_reserve`'s parameters against a block of `block` bytes;
+/// returns the capacity.
+fn check_bloom_params(error_rate: f64, capacity: i64, block: usize) -> u64 {
+    if !(error_rate > 0.0 && error_rate < 1.0) {
+        raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: error_rate must be between 0 and 1 (exclusive)", None);
+    }
+    if capacity < 1 {
+        raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: capacity must be at least 1", None);
+    }
+    let capacity = capacity as u64;
+    let needed = bloom::needed_bytes(error_rate, capacity);
+    if needed > block as u64 {
+        raise(
+            ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+            format!(
+                "pg_kv: a Bloom filter for {capacity} items at error rate {error_rate} needs {needed} bytes; pg_kv.bloom_filter_bytes is {block}"
+            ),
+            Some(&format!(
+                "At this error rate a filter holds at most {} items; raise pg_kv.bloom_filter_bytes (requires a restart) or the error rate.",
+                bloom::max_capacity(error_rate, block)
+            )),
+        );
+    }
+    capacity
+}
+
+/// Adds `items` in order to the Bloom filter under `key`, creating a default
+/// one (1 % error, as many items as a block holds) when it is missing.
+fn bf_add_all(key: &str, items: &[&str]) -> Vec<bool> {
+    let kv = kv();
+    check_region_enabled(&kv, RegionKind::Bloom);
+    let block = kv.region(RegionKind::Bloom).g.block_size;
+    let capacity = bloom::max_capacity(bloom::DEFAULT_ERROR_RATE, block).max(1);
+    let init = move |b: &mut [u8]| bloom::init(b, bloom::DEFAULT_ERROR_RATE, capacity);
+    block_write(key, RegionKind::Bloom, Some(&init), false, |b, _| {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match bloom::add(b, item.as_bytes()) {
+                bloom::Added::New => out.push(true),
+                bloom::Added::Present => out.push(false),
+                // block_write removes a filter this call created.
+                bloom::Added::Full => return Err(KvError::AtCapacity(RegionKind::Bloom, bloom::header(b).capacity)),
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
 /// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -565,6 +621,7 @@ fn kind_name(kind: u32) -> &'static str {
         KIND_BYTES => "bytea",
         KIND_JSON => "jsonb",
         KIND_HLL => "hyperloglog",
+        KIND_BLOOM => "bloom",
         _ => "unknown",
     }
 }
@@ -789,6 +846,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
             let block = kv.region(r).block_ref(br.block);
             let check = match r {
                 RegionKind::Hll => hll::check(block),
+                RegionKind::Bloom => bloom::check(block),
             };
             if let Err(e) = check {
                 return Some(format!("{} in slot {i}: {e}", r.name()));
@@ -1428,7 +1486,7 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
     fn pfadd(key: &str, elements: VariadicArray<'_, &str>) -> bool {
         let elements: Vec<&str> = elements.iter().map(|e| e.unwrap_or_else(|| null_argument("element"))).collect();
         let zero = |_: &mut [u8]| {};
-        block_write(key, RegionKind::Hll, Some(&zero), |regs, created| {
+        block_write(key, RegionKind::Hll, Some(&zero), false, |regs, created| {
             let mut changed = created;
             for e in &elements {
                 changed |= hll::add(regs, e.as_bytes());
@@ -1455,10 +1513,86 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
     fn pfmerge(dest: &str, sources: VariadicArray<'_, String>) {
         let acc = hll_union(sources.iter());
         let zero = |_: &mut [u8]| {};
-        block_write(dest, RegionKind::Hll, Some(&zero), |regs, _| {
+        block_write(dest, RegionKind::Hll, Some(&zero), false, |regs, _| {
             hll::merge_packed(&acc, regs);
             Ok(())
         });
+    }
+
+    // ---------------------------------------------------------- Bloom filters
+
+    /// Creates an empty Bloom filter for `capacity` items at false-positive
+    /// rate `error_rate` (Redis' BF.RESERVE ... NONSCALING). 42710 when the key
+    /// exists; 54000 when the filter needs more than `pg_kv.bloom_filter_bytes`
+    /// or every Bloom block is in use.
+    #[pg_extern]
+    fn bf_reserve(key: &str, error_rate: f64, capacity: i64) {
+        let kv = super::kv();
+        check_region_enabled(&kv, RegionKind::Bloom);
+        let block = kv.region(RegionKind::Bloom).g.block_size;
+        let capacity = check_bloom_params(error_rate, capacity, block);
+        let init = move |b: &mut [u8]| bloom::init(b, error_rate, capacity);
+        block_write(key, RegionKind::Bloom, Some(&init), true, |_, _| Ok(()));
+    }
+
+    /// Adds `item`; true if it was not in the filter yet (false may also be a
+    /// false positive). A missing key gets a filter at 1 % error with the
+    /// largest capacity a block holds. 54000 when the filter is at capacity.
+    #[pg_extern]
+    fn bf_add(key: &str, item: &str) -> bool {
+        bf_add_all(key, &[item]).first().copied().unwrap_or(false)
+    }
+
+    /// `kv.bf_add` for several items, in order; one result per item. Items
+    /// before one that hits the capacity stay added (54000 is raised).
+    #[pg_extern]
+    fn bf_madd(key: &str, items: VariadicArray<'_, &str>) -> Vec<bool> {
+        let items: Vec<&str> = items.iter().map(|e| e.unwrap_or_else(|| null_argument("item"))).collect();
+        bf_add_all(key, &items)
+    }
+
+    /// True if `item` may have been added (false positives at the filter's
+    /// error rate, never false negatives); false for a missing key.
+    #[pg_extern]
+    fn bf_exists(key: &str, item: &str) -> bool {
+        block_read(key, RegionKind::Bloom, |b| Ok(bloom::contains(b, item.as_bytes()))).unwrap_or(false)
+    }
+
+    /// `kv.bf_exists` for several items; one result per item.
+    #[pg_extern]
+    fn bf_mexists(key: &str, items: VariadicArray<'_, &str>) -> Vec<bool> {
+        let items: Vec<&str> = items.iter().map(|e| e.unwrap_or_else(|| null_argument("item"))).collect();
+        block_read(key, RegionKind::Bloom, |b| Ok(items.iter().map(|i| bloom::contains(b, i.as_bytes())).collect()))
+            .unwrap_or_else(|| vec![false; items.len()])
+    }
+
+    /// Items added to the filter (Redis' BF.CARD); 0 for a missing key.
+    #[pg_extern]
+    fn bf_card(key: &str) -> i64 {
+        block_read(key, RegionKind::Bloom, |b| Ok(bloom::header(b).items as i64)).unwrap_or(0)
+    }
+
+    /// The filter's parameters; no row for a missing key.
+    #[pg_extern]
+    fn bf_info(
+        key: &str,
+    ) -> TableIterator<
+        'static,
+        (
+            name!(capacity, i64),
+            name!(items, i64),
+            name!(error_rate, f64),
+            name!(hashes, i32),
+            name!(bits, i64),
+            name!(size_bytes, i64),
+        ),
+    > {
+        let block = super::kv().region(RegionKind::Bloom).g.block_size as i64;
+        let row = block_read(key, RegionKind::Bloom, |b| {
+            let h = bloom::header(b);
+            Ok((h.capacity as i64, h.items as i64, h.error_rate, h.hashes as i32, h.bits as i64, block))
+        });
+        TableIterator::new(row)
     }
 
     // ----------------------------------------------------------- maintenance
@@ -1621,6 +1755,8 @@ $$;
             name!(stats_reset, Option<TimestampWithTimeZone>),
             name!(hyperloglogs, i64),
             name!(hyperloglog_capacity, i64),
+            name!(bloom_filters, i64),
+            name!(bloom_filter_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -1672,6 +1808,8 @@ $$;
             timestamptz(h.stats_reset.load(Relaxed)),
             blocks[RegionKind::Hll.index()],
             kv.region(RegionKind::Hll).g.blocks as i64,
+            blocks[RegionKind::Bloom.index()],
+            kv.region(RegionKind::Bloom).g.blocks as i64,
         ))
     }
 
@@ -1930,6 +2068,22 @@ pub extern "C-unwind" fn _PG_init() {
         1 << 20,
     );
     define_int(
+        c"pg_kv.max_bloom_filters",
+        c"Number of Bloom filters (kv.bf_reserve, kv.bf_add) the server can hold (0 disables them).",
+        c"Each takes a preallocated block of pg_kv.bloom_filter_bytes; creating one fails with 54000 when all are in use.",
+        &MAX_BLOOM_FILTERS,
+        0,
+        1 << 20,
+    );
+    define_int(
+        c"pg_kv.bloom_filter_bytes",
+        c"Size of every Bloom filter block in bytes, its header included.",
+        c"The largest filter kv.bf_reserve can create; 16384 holds about 13 600 items at 1% error.",
+        &BLOOM_FILTER_BYTES,
+        64,
+        1 << 26,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -1974,6 +2128,8 @@ pub mod pg_test {
             "pg_kv.max_hash_fields=256",
             "pg_kv.max_set_members=256",
             "pg_kv.max_hyperloglogs=8",
+            "pg_kv.max_bloom_filters=4",
+            "pg_kv.bloom_filter_bytes=4096",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }

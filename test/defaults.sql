@@ -11,6 +11,14 @@ BEGIN
   BEGIN PERFORM kv.pfmerge('d:h', 'd:g'); RAISE EXCEPTION 'no error';
   EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
   ASSERT kv.ttl('d:h') = -2;
+  ASSERT current_setting('pg_kv.max_bloom_filters') = '0' AND (SELECT bloom_filter_capacity = 0 FROM kv.stats());
+  BEGIN PERFORM kv.bf_add('d:b', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.bf_reserve('d:b', 0.01, 10); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.bf_exists('d:b', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  ASSERT kv.ttl('d:b') = -2;
   ASSERT current_setting('pg_kv.max_hash_fields') = '50000' AND current_setting('pg_kv.max_set_members') = '100000';
   ASSERT kv.hset('d:hash', 'f', 'v') AND kv.sadd('d:set', 'm');
   PERFORM kv.del('d:hash'), kv.del('d:set');

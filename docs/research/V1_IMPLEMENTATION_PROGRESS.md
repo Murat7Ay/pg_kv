@@ -24,7 +24,9 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 5 observability | `feat/observability` | yes | yes | yes | yes (fe889ce) | yes | yes | yes (`main` 4bf938d) |
 | V verify-global | — | no | | | | | | |
 | 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
-| 6B–6F Bloom, Cuckoo, Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
+| 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes (SQL suite on PG 16, host build; pgrx 31/31 on PG 18) | pending (GitHub Actions) | yes | yes | no |
+| 6C Cuckoo filter | — | draft core (`docs/research/drafts/cuckoo.rs`, not compiled) | | | | | | |
+| 6D–6F Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -201,6 +203,24 @@ ubuntu-24.04 runners with the same 2/2 CPU quotas.
 
 Every major compiled pg_kv in this run and ran its `#[pg_test]` tests (no
 layer cache hits for the tests). All pgbench runs: 0 failed transactions.
+
+## Parking note (2026-12-17)
+
+Work moved to a cloud session. `main` was fast-forwarded to `feat/observability`
+(4bf938d), the last commit validated on PostgreSQL 15-18. Next steps, in order:
+
+1. `feat/hyperloglog` (9e74875): finish `./ci/local.sh 15 16 17 18` (a local run was in
+   progress at parking time), save the evidence (`ci/save-evidence.sh`), record it here.
+2. `feat/bloom-filter`: run `PG_MAJOR=18 ./test/run.sh` (bloom.sql, bloom_stress.sql,
+   bloom_concurrency.sql, limits/defaults/smoke/stats updates are untested), fix,
+   squash the WIP commit into one feature commit, validate 15-18, record evidence.
+3. 6C Cuckoo: move `docs/research/drafts/cuckoo.rs` to `src/cuckoo.rs`, wire it like
+   Bloom (RegionKind::Cuckoo, `pg_kv.max_cuckoo_filters` default 0,
+   `pg_kv.cuckoo_filter_bytes`), `kv.cf_reserve/cf_add/cf_addnx/cf_exists/cf_del/cf_count/cf_info`.
+4. 6D Count-Min, 6E Top-K, 6F Bitmap, T1, T2, migration docs, release 1.0.0.
+
+Decision recorded 2026-12-17: `kv.bf_reserve` on an existing key of any kind raises
+`42710` (duplicate_object), as Redis' "item exists" (user confirmed).
 
 ## Technical debt
 

@@ -208,4 +208,26 @@ BEGIN
   ASSERT (SELECT hyperloglogs FROM kv.stats()) = 0, 'flush frees every block';
 END $$;
 
+-- Bloom region (pg_kv.max_bloom_filters = 3, 1024-byte blocks): a full region
+-- refuses new filters, an oversized reservation is refused, nothing is evicted.
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  BEGIN PERFORM kv.bf_reserve('G0', 0.01, 1000); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  FOR i IN 1..3 LOOP PERFORM kv.bf_reserve('G' || i, 0.01, 100); PERFORM kv.bf_add('G' || i, 'x'); END LOOP;
+  ASSERT (SELECT bloom_filters = 3 AND bloom_filter_capacity = 3 FROM kv.stats());
+  BEGIN PERFORM kv.bf_add('G4', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  BEGIN PERFORM kv.bf_reserve('G4', 0.01, 10); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT kv.ttl('G4') = -2 AND kv.ttl('G0') = -2, 'nothing was created';
+  FOR i IN 1..3 LOOP ASSERT kv.bf_exists('G' || i, 'x'), 'no live filter was evicted'; END LOOP;
+  PERFORM kv.del('G3');
+  ASSERT kv.bf_add('G4', 'x'), 'a freed block is reused';
+  PERFORM kv.verify();
+  PERFORM kv.flush();
+  ASSERT (SELECT bloom_filters FROM kv.stats()) = 0, 'flush frees every block';
+END $$;
+
 SELECT 'limits OK' AS result;
