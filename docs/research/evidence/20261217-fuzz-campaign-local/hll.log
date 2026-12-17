@@ -1,0 +1,5 @@
+INFO: Seed: 1612696943
+#116	INITED cov: 130 ft: 449 corp: 105/2848b exec/s: 116 rss: 82Mb
+#36270	DONE   cov: 130 ft: 461 corp: 122/3858b lim: 163 exec/s: 60 rss: 405Mb
+Done 36270 runs in 601 second(s)
+exit 0

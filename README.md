@@ -540,6 +540,13 @@ POST_STATUS=1 ./ci/local.sh    # also set a "local-ci" commit status on GitHub
 
 It writes the logs and a report to `ci/results/<time>-<commit>/`. The CPU quotas match a GitHub runner (`SERVER_CPUS=2 CLIENT_CPUS=2`) unless you override them.
 
+The pure-Rust cores of the probabilistic structures and bitmaps also have a **fuzz harness** (`fuzz/`, see `fuzz/README.md`). One target per structure runs fuzzed operations against the core and a plain model: no false negatives, no underestimates, exact bits, refused operations change nothing, and the structure's `check()` passes after every step. One more target feeds arbitrary bytes to every `check()`, which must never panic. CI replays every target on stable over the saved corpus and 3 000 seeded inputs, then fuzzes each one for a minute with libFuzzer:
+
+```bash
+cd fuzz && cargo test --release                                       # stable replay
+cargo +nightly fuzz run cuckoo --features libfuzzer -- -max_total_time=600
+```
+
 The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`), which `cargo pgrx test` runs in the Dockerfile's `pgrx-test` target (`./ci/pgrx-test.sh [majors]`). They pin down single-session semantics function by function: return values, SQLSTATEs, `kv.verify()` after mutations. They also cover on-demand reclamation of expired locks deterministically, on a server whose sweeper never runs. Concurrency, eviction under load and server configurations stay in the SQL and pgbench parts:
 
 - **Functional SQL tests** (`smoke.sql`, `rate_limit.sql`, `zset.sql`, `locks.sql`) for strings, TTL, eviction, conditional sets, locks, the token bucket, sorted sets and access control. Every error case asserts its SQLSTATE, not only the message. Sorted sets are also run through 30k random `zadd`/`zincrby`/`zrem` operations, and every member's score and rank is compared against a plain SQL table used as ground truth.

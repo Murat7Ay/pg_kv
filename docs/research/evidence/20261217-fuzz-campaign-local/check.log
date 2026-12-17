@@ -1,0 +1,5 @@
+INFO: Seed: 845123874
+#2	INITED cov: 97 ft: 98 corp: 1/1b exec/s: 0 rss: 33Mb
+#1505104	DONE   cov: 174 ft: 287 corp: 84/6950b lim: 4096 exec/s: 2504 rss: 386Mb
+Done 1505104 runs in 601 second(s)
+exit 0

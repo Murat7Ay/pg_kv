@@ -19,4 +19,8 @@ for f in "$src"/pgrx-test-pg*.log; do
     echo "pgrx-test layer CACHED: not re-run in this build (same inputs as an earlier run)" >> "$out"
   fi
 done
+# The fuzz job (GitHub Actions only): test results and libFuzzer's summaries.
+if [ -e "$src/fuzz.log" ]; then
+  grep -E 'test result|corpus inputs|Running `|Done [0-9]+ runs|DONE|SUMMARY|panicked|^warning|^error' "$src/fuzz.log" > "$dst/fuzz.log" || true
+fi
 echo "$dst"

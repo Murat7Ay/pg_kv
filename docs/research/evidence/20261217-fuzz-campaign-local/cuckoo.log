@@ -1,0 +1,5 @@
+INFO: Seed: 1680044234
+#783	INITED cov: 462 ft: 2438 corp: 404/136Kb exec/s: 0 rss: 74Mb
+#454102	DONE   cov: 471 ft: 2551 corp: 509/216Kb lim: 3265 exec/s: 755 rss: 517Mb
+Done 454102 runs in 601 second(s)
+exit 0

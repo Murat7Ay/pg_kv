@@ -30,6 +30,34 @@ jobs:
           cache-from: type=gha,scope=toolchain
           cache-to: type=gha,mode=max,scope=toolchain
 
+  # The probabilistic structures and bitmaps are plain Rust over a byte slice:
+  # replay their fuzz targets on stable (corpus + seeded inputs), then fuzz
+  # each one for a minute with libFuzzer. See fuzz/README.md.
+  fuzz:
+    name: Fuzz (pure-Rust cores)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Replay on stable
+        working-directory: fuzz
+        run: cargo test --release
+      - name: Install nightly and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked
+      - name: libFuzzer, 60 s per target
+        working-directory: fuzz
+        run: |
+          for t in hll bloom cuckoo cms topk bitmap check; do
+            cargo +nightly fuzz run "$t" --features libfuzzer -- -max_total_time=60 -rss_limit_mb=4096
+          done
+      - name: Crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+
   test:
     name: PostgreSQL ${{ matrix.pg }}
     needs: toolchain

@@ -29,7 +29,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes | yes (ab374fe, GitHub Actions run 50139595866) | yes | yes | yes (`main`, 2026-12-17) |
 | 6E Top-K | `feat/topk` | yes | yes | yes | yes (1baf225, GitHub Actions run 50141517613) | yes | yes | yes (`main`, 2026-12-17) |
 | 6F Bitmap | `feat/bitmap` | yes | yes | yes | yes (5576fbf, GitHub Actions run 50144444634) | yes | yes | yes (`main`, 2026-12-17) |
-| T1 fuzz, T2 soak/bench | — | no | | | | | | |
+| T1 fuzz | `feat/fuzz` | yes | yes | yes (stable replay; libFuzzer 10 min per target, no crash) | pending (GitHub Actions) | yes | yes | no |
+| T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
 ## Decisions
@@ -331,4 +332,3 @@ Decision recorded 2026-12-17: `kv.bf_reserve` on an existing key of any kind rai
 
 - Non-UTF-8 text arguments are refused by pgrx with `XX000` rather than `22021` (H1 finding).
 - Verify gaps (orphaned pool nodes): addressed in P (global accounting in `kv.verify()`).
-- No fuzz harness yet (T1).

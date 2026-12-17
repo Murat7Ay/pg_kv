@@ -1,0 +1,83 @@
+# Fuzz harness for pg_kv's pure-Rust cores (the probabilistic structures and
+# bitmaps), which build without pgrx. See README.md in this directory.
+[package]
+name = "pg_kv-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# Builds the libFuzzer targets (`cargo +nightly fuzz run <target> --features libfuzzer`).
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+siphasher = "1"
+libfuzzer-sys = { version = "0.4", optional = true }
+
+# Not a member of the extension's build.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+overflow-checks = true
+debug-assertions = true
+
+[[bin]]
+name = "hll"
+path = "fuzz_targets/hll.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bloom"
+path = "fuzz_targets/bloom.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cuckoo"
+path = "fuzz_targets/cuckoo.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cms"
+path = "fuzz_targets/cms.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "topk"
+path = "fuzz_targets/topk.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bitmap"
+path = "fuzz_targets/bitmap.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check"
+path = "fuzz_targets/check.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false

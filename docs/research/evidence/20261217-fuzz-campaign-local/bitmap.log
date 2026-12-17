@@ -1,0 +1,5 @@
+INFO: Seed: 769044697
+#429	INITED cov: 294 ft: 1488 corp: 366/92Kb exec/s: 0 rss: 42Mb
+#11740488	DONE   cov: 295 ft: 1522 corp: 378/96Kb lim: 4096 exec/s: 19534 rss: 469Mb
+Done 11740488 runs in 601 second(s)
+exit 0

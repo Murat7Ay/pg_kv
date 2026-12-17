@@ -19,6 +19,11 @@ mkdir -p "$OUT"
 declare -A RESULT TIME WARN SERVER
 MAJORS=""
 while IFS=$'\t' read -r id name concl started completed; do
+  if [ "${name#Fuzz}" != "$name" ]; then
+    gh api "repos/$REPO/actions/jobs/$id/logs" | sed -E 's/^[0-9T:.-]+Z //' >"$OUT/fuzz.log"
+    FUZZ=$([ "$concl" = success ] && echo passed || echo "$concl")
+    continue
+  fi
   pg=${name#PostgreSQL }
   [ "$pg" = "$name" ] && continue
   MAJORS+=" $pg"
@@ -46,6 +51,10 @@ done < <(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | [.id, .name
   for pg in $MAJORS; do
     echo "| $pg | ${SERVER[$pg]:-n/a} | ${RESULT[$pg]} | ${WARN[$pg]:-n/a} | ${TIME[$pg]} s |"
   done
+  if [ -n "${FUZZ:-}" ]; then
+    echo
+    echo "Fuzz job (pure-Rust cores, fuzz/README.md): $FUZZ; \`fuzz.log\`."
+  fi
   echo
   echo "Logs: \`$OUT/\`"
 } >"$OUT/report.md"
