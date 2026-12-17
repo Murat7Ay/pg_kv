@@ -25,7 +25,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | V verify-global | — | no | | | | | | |
 | 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
 | 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes | yes (2b1c93a, GitHub Actions run 50136024021) | yes | yes | yes (`main`, 2026-12-17) |
-| 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 37/37) | pending (GitHub Actions) | yes | yes | no |
+| 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes | yes (f92bae4, GitHub Actions run 50137683555) | yes | yes | yes (`main`, 2026-12-17) |
 | 6D–6F Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
@@ -228,6 +228,23 @@ compiled the identical `src/` of fdff81a with 0 warnings on every major
 (`build-pgN-source-run.log`). This run's `pgrx-test` builds compiled pg_kv on
 every major with 0 warnings and ran all 31 tests. All pgbench runs: 0 failed
 transactions.
+
+### 6C Cuckoo filter, commit f92bae4 — GitHub Actions, 2026-12-17
+
+Evidence: [`evidence/20261217-193323-f92bae4-gha50137683555/`](evidence/20261217-193323-f92bae4-gha50137683555/)
+(run [50137683555](https://github.com/Murat7Ay/pg_kv/actions/runs/50137683555), `workflow_dispatch` on `feat/cuckoo-filter`).
+
+| Major | Server | SQL suite (cuckoo.sql incl.) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | HLL concurrent = sequential | Bloom concurrent (present / counted) | Cuckoo concurrent (present of 3000 / items) | Build warnings |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 37/37 | 19 / 0 | 468 213 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4994 | 3000 / 3000 | 0 |
+| 16 | 16.16 | pass | 37/37 | 17 / 0 | 216 499 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4998 | 3000 / 3000 | 0 |
+| 17 | 17.12 | pass | 37/37 | 20 / 0 | 338 334 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4996 | 3000 / 3000 | 0 |
+| 18 | 18.7 | pass | 37/37 | 21 / 0 | 471 853 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4996 | 3000 / 3000 | 0 |
+
+Every major compiled pg_kv (release and `pg_test` builds, 0 warnings) and ran
+all 37 `#[pg_test]` tests in this run. All pgbench runs: 0 failed transactions.
+Finding fixed during implementation: the draft's unit test
+`add_exists_delete_count` never deleted `i0` and expected an empty filter.
 
 ## Parking note (2026-12-17)
 

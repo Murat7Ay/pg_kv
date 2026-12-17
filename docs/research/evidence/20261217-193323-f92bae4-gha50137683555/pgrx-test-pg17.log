@@ -1,0 +1,39 @@
+#21 55.37 running 37 tests
+#21 55.37 test bloom::unit::max_capacity_is_exact ... ok
+#21 55.37 test bloom::unit::no_false_negatives_and_bounded_false_positives ... ok
+#21 55.41 test cuckoo::unit::a_failed_insert_changes_nothing ... ok
+#21 55.41 test cuckoo::unit::add_exists_delete_count ... ok
+#21 55.43 test cuckoo::unit::at_capacity_an_add_changes_nothing ... ok
+#21 55.43 test cuckoo::unit::max_capacity_is_exact ... ok
+#21 55.43 test hll::unit::estimates_are_within_four_standard_errors ... ok
+#21 55.63 test hll::unit::merge_is_the_union ... ok
+#21 55.64 test hll::unit::registers_pack_and_unpack ... ok
+#21 55.64 test tests::pg_bloom_basics_and_errors ...        Using PgConfig("pg17") and `pg_config` from /usr/lib/postgresql/17/bin/pg_config
+#21 92.50 test tests::pg_bloom_region_exhaustion_and_reclamation ... ok
+#21 92.52 test tests::pg_bytea_is_binary_safe_and_kinds_are_strict ... ok
+#21 92.52 test tests::pg_cuckoo_basics_and_errors ... ok
+#21 92.53 test tests::pg_cuckoo_fill_delete_and_region_exhaustion ... ok
+#21 92.55 test tests::pg_element_pool_full_is_a_clean_error ... ok
+#21 92.56 test tests::pg_element_pool_nodes_are_freed_when_a_sorted_set_is_evicted ... ok
+#21 92.58 test tests::pg_element_pool_reclaims_nodes_on_every_removal_path ... ok
+#21 92.60 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ... ok
+#21 92.65 test tests::pg_force_unlock_breaks_any_lock ... ok
+#21 92.66 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#21 92.72 test tests::pg_hash_basics_and_errors ... ok
+#21 92.73 test tests::pg_hash_pool_reclamation_and_exhaustion ... ok
+#21 92.76 test tests::pg_hll_basics_and_accuracy ... ok
+#21 92.80 test tests::pg_hll_region_exhaustion_and_eviction ... ok
+#21 92.84 test tests::pg_jsonb_keeps_jsonb_semantics ... ok
+#21 92.84 test tests::pg_lock_argument_validation ... ok
+#21 92.85 test tests::pg_lock_functions_reject_other_kinds ... ok
+#21 92.86 test tests::pg_lock_is_not_transactional ... ok
+#21 92.86 test tests::pg_lock_lifecycle ... ok
+#21 92.87 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#21 92.90 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#21 92.91 test tests::pg_set_basics_and_errors ... ok
+#21 92.91 test tests::pg_set_nx_and_set_xx ... ok
+#21 92.92 test tests::pg_set_nx_on_expired_key ... ok
+#21 92.97 test tests::pg_set_pool_reclamation_and_exhaustion ... ok
+#21 93.01 test tests::pg_stats_by_type_matches_stats ... ok
+#21 93.01 test tests::pg_stats_report_locks ... ok
+#21 93.02 test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 37.65s
