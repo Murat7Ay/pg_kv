@@ -26,7 +26,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
 | 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes | yes (2b1c93a, GitHub Actions run 50136024021) | yes | yes | yes (`main`, 2026-12-17) |
 | 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes | yes (f92bae4, GitHub Actions run 50137683555) | yes | yes | yes (`main`, 2026-12-17) |
-| 6D–6F Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
+| 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 41/41) | pending (GitHub Actions) | yes | yes | no |
+| 6E–6F Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -262,6 +263,10 @@ Work moved to a cloud session. `main` was fast-forwarded to `feat/observability`
 4. 6D Count-Min, 6E Top-K, 6F Bitmap, T1, T2, migration docs, release 1.0.0.
 
 Steps 1 and 2 were done in the cloud session (results above).
+
+Decision taken 2026-12-17 (6D, Redis behaviour): `kv.cms_incrby` on a missing key raises
+`42704` (undefined_object) instead of creating a sketch, because a sketch's dimensions are
+a choice; `kv.cms_query` on a missing key returns 0.
 
 Decision recorded 2026-12-17: `kv.bf_reserve` on an existing key of any kind raises
 `42710` (duplicate_object), as Redis' "item exists" (user confirmed).

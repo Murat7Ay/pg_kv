@@ -29,6 +29,16 @@ BEGIN
   BEGIN PERFORM kv.cf_del('d:c', 'x'); RAISE EXCEPTION 'no error';
   EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
   ASSERT kv.ttl('d:c') = -2;
+  ASSERT current_setting('pg_kv.max_count_min_sketches') = '0' AND (SELECT count_min_sketch_capacity = 0 FROM kv.stats());
+  BEGIN PERFORM kv.cms_initbydim('d:m', 10, 2); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.cms_initbyprob('d:m', 0.01, 0.01); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.cms_incrby('d:m', 'x', 1); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.cms_query('d:m', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  ASSERT kv.ttl('d:m') = -2;
   ASSERT current_setting('pg_kv.max_hash_fields') = '50000' AND current_setting('pg_kv.max_set_members') = '100000';
   ASSERT kv.hset('d:hash', 'f', 'v') AND kv.sadd('d:set', 'm');
   PERFORM kv.del('d:hash'), kv.del('d:set');

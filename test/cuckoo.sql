@@ -2,7 +2,7 @@
 \set ON_ERROR_STOP 1
 DO $$
 DECLARE
-  base bigint := (SELECT cuckoo_filters FROM kv.stats());
+  base bigint;
   block int := current_setting('pg_kv.cuckoo_filter_bytes')::int;
   -- buckets are a power of two: the largest that fits the block after the 48-byte header
   maxbuckets bigint := 2 ^ floor(log(2, ((block - 48) / 8)::numeric));
@@ -11,6 +11,7 @@ DECLARE
   r record;
 BEGIN
   PERFORM kv.del(k) FROM unnest(ARRAY['c:a','c:auto','c:full','c:ttl','c:str','c:max','c:big']) k;
+  base := (SELECT cuckoo_filters FROM kv.stats());
   ASSERT (SELECT cuckoo_filter_capacity FROM kv.stats()) = current_setting('pg_kv.max_cuckoo_filters')::bigint;
 
   -- reserve: parameters, sizing and refusals

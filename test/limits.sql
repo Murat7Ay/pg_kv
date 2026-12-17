@@ -259,4 +259,32 @@ BEGIN
   ASSERT (SELECT cuckoo_filters FROM kv.stats()) = 0, 'flush frees every block';
 END $$;
 
+-- Count-Min region (pg_kv.max_count_min_sketches = 3, 1024-byte blocks: 250
+-- counters): a full region refuses new sketches, an oversized one is refused,
+-- nothing is evicted.
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  BEGIN PERFORM kv.cms_initbydim('M0', 251, 1); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  BEGIN PERFORM kv.cms_initbyprob('M0', 0.001, 0.5); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  PERFORM kv.cms_initbydim('M1', 250, 1);
+  FOR i IN 2..3 LOOP PERFORM kv.cms_initbydim('M' || i, 50, 5); END LOOP;
+  FOR i IN 1..3 LOOP PERFORM kv.cms_incrby('M' || i, 'x', i); END LOOP;
+  ASSERT (SELECT count_min_sketches = 3 AND count_min_sketch_capacity = 3 FROM kv.stats());
+  BEGIN PERFORM kv.cms_initbydim('M4', 10, 2); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  BEGIN PERFORM kv.cms_initbyprob('M4', 0.5, 0.5); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT kv.ttl('M4') = -2 AND kv.ttl('M0') = -2, 'nothing was created';
+  FOR i IN 1..3 LOOP ASSERT kv.cms_query('M' || i, 'x') = i, 'no live sketch was evicted'; END LOOP;
+  PERFORM kv.del('M3');
+  PERFORM kv.cms_initbydim('M4', 10, 2);
+  ASSERT kv.cms_incrby('M4', 'x', 1) = 1, 'a freed block is reused';
+  PERFORM kv.verify();
+  PERFORM kv.flush();
+  ASSERT (SELECT count_min_sketches FROM kv.stats()) = 0, 'flush frees every block';
+END $$;
+
 SELECT 'limits OK' AS result;

@@ -10,6 +10,7 @@
 
 mod bloom;
 mod bucket;
+mod cms;
 mod cuckoo;
 mod hash;
 mod hll;
@@ -35,7 +36,7 @@ use pool::Pool;
 use region::{BlockRef, RegionKind, N_REGIONS};
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_BLOOM, KIND_BYTES, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_BLOOM, KIND_BYTES, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -62,6 +63,8 @@ static MAX_BLOOM_FILTERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static BLOOM_FILTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(16384);
 static MAX_CUCKOO_FILTERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static CUCKOO_FILTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(16384);
+static MAX_COUNT_MIN_SKETCHES: GucSetting<i32> = GucSetting::<i32>::new(0);
+static COUNT_MIN_SKETCH_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65536);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -85,6 +88,7 @@ fn geometry() -> Geometry {
             (MAX_HYPERLOGLOGS.get(), hll::BYTES),
             (MAX_BLOOM_FILTERS.get(), BLOOM_FILTER_BYTES.get() as usize),
             (MAX_CUCKOO_FILTERS.get(), CUCKOO_FILTER_BYTES.get() as usize),
+            (MAX_COUNT_MIN_SKETCHES.get(), COUNT_MIN_SKETCH_BYTES.get() as usize),
         ],
     })
 }
@@ -634,6 +638,35 @@ fn cf_add_one(key: &str, item: &str, nx: bool) -> bool {
     .unwrap_or(false)
 }
 
+/// Creates an empty `width` x `depth` Count-Min sketch under `key`: 22023 for
+/// a zero dimension, 54000 when it does not fit a block, 42710 when the key
+/// exists.
+fn cms_create(key: &str, width: u64, depth: u64) {
+    let kv = kv();
+    check_region_enabled(&kv, RegionKind::CountMin);
+    let block = kv.region(RegionKind::CountMin).g.block_size;
+    if width < 1 || depth < 1 {
+        raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: width and depth must be at least 1", None);
+    }
+    let needed = cms::needed_bytes(width, depth);
+    if needed > block as u64 {
+        raise(
+            ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+            format!(
+                "pg_kv: a {width} x {depth} Count-Min sketch needs {needed} bytes; pg_kv.count_min_sketch_bytes is {block}"
+            ),
+            Some(&format!(
+                "A block holds {} counters (width x depth); raise pg_kv.count_min_sketch_bytes (requires a restart) or reduce the dimensions.",
+                (block - cms::HEADER) / 4
+            )),
+        );
+    }
+    // Both fit in u32: width x depth x 4 bytes fit a block of at most 64 MiB.
+    let (w, d) = (width as u32, depth as u32);
+    let init = move |b: &mut [u8]| cms::init(b, w, d);
+    block_write(key, RegionKind::CountMin, Some(&init), true, |_, _| Ok(()));
+}
+
 /// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -648,6 +681,7 @@ fn kind_name(kind: u32) -> &'static str {
         KIND_HLL => "hyperloglog",
         KIND_BLOOM => "bloom",
         KIND_CUCKOO => "cuckoo",
+        KIND_CMS => "count_min",
         _ => "unknown",
     }
 }
@@ -874,6 +908,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
                 RegionKind::Hll => hll::check(block),
                 RegionKind::Bloom => bloom::check(block),
                 RegionKind::Cuckoo => cuckoo::check(block),
+                RegionKind::CountMin => cms::check(block),
             };
             if let Err(e) = check {
                 return Some(format!("{} in slot {i}: {e}", r.name()));
@@ -1727,6 +1762,81 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
         TableIterator::new(row)
     }
 
+    // ------------------------------------------------------ Count-Min sketches
+
+    /// Creates an empty Count-Min sketch of `depth` rows of `width` 32-bit
+    /// counters (Redis' CMS.INITBYDIM). 42710 when the key exists; 54000 when
+    /// it needs more than `pg_kv.count_min_sketch_bytes` or every Count-Min
+    /// block is in use; 22023 for a dimension below 1.
+    #[pg_extern]
+    fn cms_initbydim(key: &str, width: i64, depth: i64) {
+        cms_create(key, width.max(0) as u64, depth.max(0) as u64);
+    }
+
+    /// Creates an empty Count-Min sketch that overestimates an item's count by
+    /// at most `error` x the total count with probability `1 - probability`
+    /// (Redis' CMS.INITBYPROB: width = ceil(2 / error), depth =
+    /// ceil(log2(1 / probability))). 22023 unless both are in (0, 1).
+    #[pg_extern]
+    fn cms_initbyprob(key: &str, error: f64, probability: f64) {
+        if !(error > 0.0 && error < 1.0) || !(probability > 0.0 && probability < 1.0) {
+            raise(
+                ERRCODE_INVALID_PARAMETER_VALUE,
+                "pg_kv: error and probability must be between 0 and 1 (exclusive)",
+                None,
+            );
+        }
+        let (width, depth) = cms::dimensions(error, probability);
+        cms_create(key, width, depth);
+    }
+
+    /// Adds `increment` to `item`'s count and returns its new estimate (Redis'
+    /// CMS.INCRBY). 22003, with no change, when a counter would pass
+    /// 4 294 967 295; 22023 for a negative increment; 42704 when the key does
+    /// not exist (create the sketch first: its size is a choice).
+    #[pg_extern]
+    fn cms_incrby(key: &str, item: &str, increment: i64) -> i64 {
+        if increment < 0 {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: increment must not be negative", None);
+        }
+        let Ok(by) = u32::try_from(increment) else {
+            KvError::Overflow.raise()
+        };
+        let r = block_write(key, RegionKind::CountMin, None, false, |b, _| {
+            cms::incr(b, item.as_bytes(), by).map(|e| e as i64).ok_or(KvError::Overflow)
+        });
+        r.unwrap_or_else(|| {
+            raise(
+                ERRCODE_UNDEFINED_OBJECT,
+                "pg_kv: Count-Min sketch does not exist",
+                Some("Create it with kv.cms_initbydim or kv.cms_initbyprob."),
+            )
+        })
+    }
+
+    /// `item`'s estimated count: never below the true count; 0 for a missing key.
+    #[pg_extern]
+    fn cms_query(key: &str, item: &str) -> i64 {
+        block_read(key, RegionKind::CountMin, |b| Ok(cms::query(b, item.as_bytes()) as i64)).unwrap_or(0)
+    }
+
+    /// The sketch's dimensions and total count (Redis' CMS.INFO); no row for a
+    /// missing key.
+    #[pg_extern]
+    fn cms_info(
+        key: &str,
+    ) -> TableIterator<
+        'static,
+        (name!(width, i32), name!(depth, i32), name!(count, i64), name!(size_bytes, i64)),
+    > {
+        let block = super::kv().region(RegionKind::CountMin).g.block_size as i64;
+        let row = block_read(key, RegionKind::CountMin, |b| {
+            let h = cms::header(b);
+            Ok((h.width as i32, h.depth as i32, h.count as i64, block))
+        });
+        TableIterator::new(row)
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -1891,6 +2001,8 @@ $$;
             name!(bloom_filter_capacity, i64),
             name!(cuckoo_filters, i64),
             name!(cuckoo_filter_capacity, i64),
+            name!(count_min_sketches, i64),
+            name!(count_min_sketch_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -1946,6 +2058,8 @@ $$;
             kv.region(RegionKind::Bloom).g.blocks as i64,
             blocks[RegionKind::Cuckoo.index()],
             kv.region(RegionKind::Cuckoo).g.blocks as i64,
+            blocks[RegionKind::CountMin.index()],
+            kv.region(RegionKind::CountMin).g.blocks as i64,
         ))
     }
 
@@ -2236,6 +2350,22 @@ pub extern "C-unwind" fn _PG_init() {
         1 << 26,
     );
     define_int(
+        c"pg_kv.max_count_min_sketches",
+        c"Number of Count-Min sketches (kv.cms_initbydim, kv.cms_initbyprob) the server can hold (0 disables them).",
+        c"Each takes a preallocated block of pg_kv.count_min_sketch_bytes; creating one fails with 54000 when all are in use.",
+        &MAX_COUNT_MIN_SKETCHES,
+        0,
+        1 << 20,
+    );
+    define_int(
+        c"pg_kv.count_min_sketch_bytes",
+        c"Size of every Count-Min sketch block in bytes, its header included.",
+        c"The largest sketch a block holds: (bytes - 24) / 4 counters; 65536 fits kv.cms_initbyprob(key, 0.001, 0.01) (2000 x 7).",
+        &COUNT_MIN_SKETCH_BYTES,
+        64,
+        1 << 26,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -2284,6 +2414,8 @@ pub mod pg_test {
             "pg_kv.bloom_filter_bytes=4096",
             "pg_kv.max_cuckoo_filters=4",
             "pg_kv.cuckoo_filter_bytes=4096",
+            "pg_kv.max_count_min_sketches=4",
+            "pg_kv.count_min_sketch_bytes=4096",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }

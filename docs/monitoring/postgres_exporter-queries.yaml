@@ -14,7 +14,7 @@ pg_kv:
            lock_capacity_per_shard, zset_members, zset_capacity, hash_fields,
            hash_capacity, set_members, set_capacity, memory_used, memory_total,
            hyperloglogs, hyperloglog_capacity, bloom_filters, bloom_filter_capacity,
-           cuckoo_filters, cuckoo_filter_capacity
+           cuckoo_filters, cuckoo_filter_capacity, count_min_sketches, count_min_sketch_capacity
     FROM kv.stats()
   metrics:
     - entries:                 {usage: GAUGE,   description: "Live keys (all kinds)"}
@@ -43,6 +43,8 @@ pg_kv:
     - bloom_filter_capacity:   {usage: GAUGE,   description: "Bloom region size (pg_kv.max_bloom_filters; 0 = off)"}
     - cuckoo_filters:          {usage: GAUGE,   description: "Cuckoo filters in use"}
     - cuckoo_filter_capacity:  {usage: GAUGE,   description: "Cuckoo region size (pg_kv.max_cuckoo_filters; 0 = off)"}
+    - count_min_sketches:      {usage: GAUGE,   description: "Count-Min sketches in use"}
+    - count_min_sketch_capacity: {usage: GAUGE, description: "Count-Min region size (pg_kv.max_count_min_sketches; 0 = off)"}
 
 pg_kv_type:
   query: "SELECT kind, keys, elements, memory_bytes FROM kv.stats_by_type()"

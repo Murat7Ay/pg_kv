@@ -190,7 +190,7 @@ Members come from one pool shared by every set, `pg_kv.max_set_members` members 
 
 ### Probabilistic structures
 
-HyperLogLog, Bloom filters and Cuckoo filters are available now. Count-Min, Top-K and bitmaps follow the same model:
+HyperLogLog, Bloom filters, Cuckoo filters and Count-Min sketches are available now. Top-K and bitmaps follow the same model:
 - Each type has its own preallocated region of fixed-size blocks and its own capacity setting.
 - **All of them are off by default** (capacity 0). To enable one, set its capacity and restart PostgreSQL.
 - While a type is off, its functions fail with `55000` and a hint naming the setting.
@@ -265,6 +265,26 @@ SELECT * FROM kv.cf_info('active:sessions');             -- capacity, items, del
 - **Hashing:** a 128-bit SipHash-1-3 with a fixed key (bucket and fingerprint from independent halves), so filters behave identically on every server.
 - **Capacity:** `pg_kv.max_cuckoo_filters` filters (default 0, off), each `pg_kv.cuckoo_filter_bytes`, reserved at server start.
 
+#### Count-Min sketches (frequency estimates)
+
+```sql
+-- postgresql.conf: pg_kv.max_count_min_sketches = 100   (64 KB each by default; restart)
+SELECT kv.cms_initbyprob('hits:urls', 0.001, 0.01);  -- off by <= 0.1 % of the total, 99 % of the time
+SELECT kv.cms_initbydim('hits:ips', 2000, 5);        -- or explicit width x depth
+SELECT kv.cms_incrby('hits:urls', '/home', 1);       -- the new estimate
+SELECT kv.cms_query('hits:urls', '/home');           -- never below the true count
+SELECT * FROM kv.cms_info('hits:urls');              -- width, depth, count (total), size_bytes
+```
+
+- **Structure:** `depth` rows of `width` 32-bit counters (Cormode and Muthukrishnan). An increment adds to one counter per row; the estimate is the smallest of them, so it never undercounts.
+- **Sizing:** `kv.cms_initbyprob(key, error, probability)` uses Redis' formulas, `width = ceil(2 / error)` and `depth = ceil(log2(1 / probability))`; `(0.001, 0.01)` gives 2000 x 7. `kv.cms_initbydim(key, width, depth)` takes them directly.
+  - Both fail with `42710` when the key exists (of any kind), and with `22023` for a dimension below 1 or an `error` / `probability` outside (0, 1).
+  - A sketch needs `24 + 4 x width x depth` bytes. If that is more than `pg_kv.count_min_sketch_bytes` (default 65 536, which holds 16 378 counters), creation fails with `54000`.
+- **No default sketch:** `kv.cms_incrby` on a missing key fails with `42704` (`undefined_object`), as Redis' CMS.INCRBY does, because a sketch's size is a choice. `kv.cms_query` on a missing key returns 0 and `kv.cms_info` no row.
+- **Counters do not wrap:** an increment that would take any of the item's counters past 4 294 967 295 fails with `22003` and changes nothing; so does an increment above that value. A negative increment is `22023`; 0 returns the estimate.
+- **Hashing:** a 128-bit SipHash-1-3 with a fixed key, with double hashing for the row positions, so sketches behave identically on every server.
+- **Capacity:** `pg_kv.max_count_min_sketches` sketches (default 0, off), each `pg_kv.count_min_sketch_bytes`, reserved at server start.
+
 ### Binary and JSON values
 
 ```sql
@@ -282,7 +302,7 @@ SELECT kv.get_jsonb('cfg') ->> 'retries';        -- '3': jsonb operators work on
 
 ### Value kinds
 
-A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set, a HyperLogLog, a Bloom filter, a Cuckoo filter or a lock:
+A key holds a string, binary data, a jsonb value, a token bucket, a sorted set, a hash, a set, a HyperLogLog, a Bloom filter, a Cuckoo filter, a Count-Min sketch or a lock:
 - An operation on the wrong kind fails with `WRONGTYPE`, as in Redis.
 - `kv.set`, `kv.set_xx` and `kv.del` work on any kind except a live lock (`55006`). `kv.get` and `kv.ttl` read a lock's token and time left.
 - `kv.ttl` and `kv.expire` work on any kind too, so a whole leaderboard can expire.
@@ -314,9 +334,9 @@ builder.Services.AddRateLimiter(o => o
   - Sorted-set member pool: `max_zset_members × (max_member_bytes + 48 B + 4/3 × 4 B)`, about 12 MB with the defaults.
   - Hash field pool: `max_hash_fields × (max_hash_field_bytes + max_hash_value_bytes + 32 B + 4/3 × 4 B)`, about 18 MB with the defaults.
   - Set member pool: `max_set_members × (max_set_member_bytes + 32 B + 4/3 × 4 B)`, about 10 MB with the defaults.
-  - Probabilistic structures: one region per type, `capacity × (block size + 4 B)`. HyperLogLog blocks are 12 288 B, Bloom and Cuckoo blocks `pg_kv.bloom_filter_bytes` and `pg_kv.cuckoo_filter_bytes` (rounded up to 8). Every region is 0 B by default.
+  - Probabilistic structures: one region per type, `capacity × (block size + 4 B)`. HyperLogLog blocks are 12 288 B, Bloom, Cuckoo and Count-Min blocks `pg_kv.bloom_filter_bytes`, `pg_kv.cuckoo_filter_bytes` and `pg_kv.count_min_sketch_bytes` (rounded up to 8). Every region is 0 B by default.
   - Each pool and region is preallocated whole at server start and never grows. Setting a pool's size GUC to 0 disables that type and gives back its memory, but like every pg_kv setting it takes effect only after a restart.
-  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 6` LWLocks (128 B each) from PostgreSQL's lock array: one per shard, one per element pool and one per probabilistic region. A region's lock guards only its free list. A structure's contents are guarded by its key's shard lock.
+  - `SELECT shmem_bytes FROM kv.stats()` reports the exact figure; PostgreSQL's `pg_shmem_allocations` view shows the same segment plus at most a cache line of alignment. The defaults come to about 99 MB. Besides the segment, pg_kv takes `pg_kv.shards + 7` LWLocks (128 B each) from PostgreSQL's lock array: one per shard, one per element pool and one per probabilistic region. A region's lock guards only its free list. A structure's contents are guarded by its key's shard lock.
 - **Sharding:** the key table is split into `pg_kv.shards` shards (default 64), each with its own LWLock. Reads take a shared lock and writes an exclusive one, on that shard only.
 - **Hash table per shard:** open addressing with linear probing and backward-shift deletion, so there are no tombstones. Each shard stays at most about 75% full.
 - **Hashing:** keys and sorted-set members are hashed with SipHash-1-3, keyed with a random seed drawn at server start. Clients cannot precompute keys that collide into one shard or probe run (hash flooding).
@@ -375,6 +395,8 @@ Then, in either case:
 | `pg_kv.bloom_filter_bytes` | 16384 | size of every Bloom block, header (40 B) included (64–64 MiB); the largest filter `kv.bf_reserve` can create |
 | `pg_kv.max_cuckoo_filters` | 0 (off) | Cuckoo filters (0–1 048 576), one block each, reserved at start; creating one fails with `54000` when all are in use |
 | `pg_kv.cuckoo_filter_bytes` | 16384 | size of every Cuckoo block, header (48 B) included (64–64 MiB); the largest filter `kv.cf_reserve` can create (buckets are a power of two) |
+| `pg_kv.max_count_min_sketches` | 0 (off) | Count-Min sketches (0–1 048 576), one block each, reserved at start; creating one fails with `54000` when all are in use |
+| `pg_kv.count_min_sketch_bytes` | 65536 | size of every Count-Min block, header (24 B) included (64–64 MiB): `(bytes - 24) / 4` counters, the largest sketch `kv.cms_initbydim` / `kv.cms_initbyprob` can create |
 | `pg_kv.lock_shard_percent` | 50 | share of each shard's capacity that locks may take (1–90); `kv.lock` fails with `54000` beyond it |
 
 ## Semantics: read this before using it
@@ -411,6 +433,7 @@ SELECT kv.stats_reset();           -- owner-only: zero the counters
 | `hyperloglogs` / `hyperloglog_capacity` | gauge | HyperLogLog blocks in use / region size (`pg_kv.max_hyperloglogs`) |
 | `bloom_filters` / `bloom_filter_capacity` | gauge | Bloom blocks in use / region size (`pg_kv.max_bloom_filters`) |
 | `cuckoo_filters` / `cuckoo_filter_capacity` | gauge | Cuckoo blocks in use / region size (`pg_kv.max_cuckoo_filters`) |
+| `count_min_sketches` / `count_min_sketch_capacity` | gauge | Count-Min blocks in use / region size (`pg_kv.max_count_min_sketches`) |
 | `stats_reset` | timestamptz | when the counters were last reset (server start or `kv.stats_reset()`) |
 
 `kv.stats()` reads per-shard counters under shared locks and is cheap. `kv.stats_by_type()` scans every slot, O(`pg_kv.max_entries`), so poll it at monitoring intervals, not per request.
@@ -440,13 +463,14 @@ Errors carry a SQLSTATE, so clients can react without parsing messages:
 | SQLSTATE | Condition | When |
 |---|---|---|
 | `42809` | `wrong_object_type` | WRONGTYPE: e.g. `kv.get` on a sorted set, hash, bytea or jsonb key, `kv.zadd`, `kv.hset` or `kv.sadd` on a string, `kv.unlock` on a string |
-| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; probabilistic region full (new structure); Bloom or Cuckoo filter at its capacity, a Cuckoo insert with no free slot, or a reservation larger than `pg_kv.bloom_filter_bytes` / `pg_kv.cuckoo_filter_bytes`; the key's shard is at its lock quota (`kv.lock`) |
+| `54000` | `program_limit_exceeded` | key, value, token, member or hash field/value larger than its limit; sorted-set member, hash field or set member pool full; probabilistic region full (new structure); Bloom or Cuckoo filter at its capacity, a Cuckoo insert with no free slot, or a reservation larger than `pg_kv.bloom_filter_bytes` / `pg_kv.cuckoo_filter_bytes` / `pg_kv.count_min_sketch_bytes`; the key's shard is at its lock quota (`kv.lock`) |
 | `55006` | `object_in_use` | `kv.set`, `kv.set_xx`, `kv.del` or `kv.expire` on a key that holds a live lock |
 | `22023` | `invalid_parameter_value` | non-positive interval or TTL, bad `capacity`/`cost`, NaN score, empty lock token |
 | `22P02` | `invalid_text_representation` | `kv.incr` on a value that is not an integer |
-| `22003` | `numeric_value_out_of_range` | `kv.incr` overflow |
-| `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; a type disabled by its capacity setting (sorted sets, hashes, sets, HyperLogLog, Bloom and Cuckoo filters) |
-| `42710` | `duplicate_object` | `kv.bf_reserve` or `kv.cf_reserve` on a key that already exists |
+| `22003` | `numeric_value_out_of_range` | `kv.incr` overflow; a Count-Min counter past 4 294 967 295 |
+| `55000` | `object_not_in_prerequisite_state` | pg_kv not preloaded; a type disabled by its capacity setting (sorted sets, hashes, sets, HyperLogLog, Bloom and Cuckoo filters, Count-Min sketches) |
+| `42710` | `duplicate_object` | `kv.bf_reserve`, `kv.cf_reserve`, `kv.cms_initbydim` or `kv.cms_initbyprob` on a key that already exists |
+| `42704` | `undefined_object` | `kv.cms_incrby` on a missing key |
 | `22004` | `null_value_not_allowed` | a `NULL` element in `kv.pfadd`, `kv.bf_madd` or `kv.bf_mexists`, or a `NULL` key among `kv.pfcount`'s keys or `kv.pfmerge`'s sources |
 | `XX001` | `data_corrupted` | `kv.verify()` found an inconsistency |
 
@@ -477,10 +501,10 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
   - shard counters match the slots;
   - every key is reachable;
   - every sorted set is a well-formed treap whose members are all indexed;
-  - every probabilistic structure's block is in use, owned by exactly one key and well formed (HyperLogLog registers hold possible ranks; a Bloom filter's header is consistent and no bit is set past its array; a Cuckoo filter's item count equals its occupied slots);
+  - every probabilistic structure's block is in use, owned by exactly one key and well formed (HyperLogLog registers hold possible ranks; a Bloom filter's header is consistent and no bit is set past its array; a Cuckoo filter's item count equals its occupied slots; every Count-Min row sums to the sketch's total);
   - each element pool's free list, index and usage count agree;
   - the containers' element counts add up to each pool's usage, and no two containers share an id, so no element is orphaned or shared (with up to 150 shards; above that, a backend cannot hold every shard lock at once, and `kv.verify()` says in a NOTICE that it skipped this cross-check).
-- **HyperLogLog under concurrency:** 32 clients add random elements of 1..5000 to one HyperLogLog. Its estimate, and its union with a HyperLogLog built sequentially from 1..5000, must equal that sequential one's exactly, so no register update was lost. 32 clients add random items of 1..5000 to one Bloom filter; afterwards every item must test present (no false negative) and the item count must be 4 900–5 000. `hll.sql` checks accuracy at cardinalities from 10 to 100 000, unions, merges, TTLs and every error. 32 clients add random items of 1..3000 to one Cuckoo filter (add-if-absent) while each adds and deletes an item of its own; afterwards every item must test present, the item count must be 2 990–3 000 and `kv.verify()` must pass, so no slot write, delete or count update was lost. `bloom.sql` checks sizing, the false-positive rate, capacity refusal and every error; `cuckoo.sql` the same plus deletion, counts and a fill to 95 % load.
+- **HyperLogLog under concurrency:** 32 clients add random elements of 1..5000 to one HyperLogLog. Its estimate, and its union with a HyperLogLog built sequentially from 1..5000, must equal that sequential one's exactly, so no register update was lost. 32 clients add random items of 1..5000 to one Bloom filter; afterwards every item must test present (no false negative) and the item count must be 4 900–5 000. `hll.sql` checks accuracy at cardinalities from 10 to 100 000, unions, merges, TTLs and every error. 32 clients add random items of 1..3000 to one Cuckoo filter (add-if-absent) while each adds and deletes an item of its own; afterwards every item must test present, the item count must be 2 990–3 000 and `kv.verify()` must pass, so no slot write, delete or count update was lost. 32 clients increment random items of one Count-Min sketch while recording the same increments in ordinary counters; the sketch's total and every estimate must match. `bloom.sql` checks sizing, the false-positive rate, capacity refusal and every error; `cuckoo.sql` the same plus deletion, counts and a fill to 95 % load; `cms.sql` compares a skewed stream of 20 000 increments against SQL ground truth (no underestimate, at most 1 % of items past the error bound) and checks counter overflow.
 - **Rate-limit exactness:** 16 clients hit one bucket and must get exactly its capacity.
 - **Lock exclusivity:** 32 clients compete for 4 locks; while holding one, each bumps a holder counter that must read exactly 1, and tries foreign-token unlock and extend, which must fail.
 - **Tiny-limits server** (1024 keys, 200 sorted-set members) covers:
@@ -488,7 +512,7 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
   - the per-shard lock quota: no lock is evicted, `kv.lock` fails with `54000`, ordinary keys still fit, and expired locks are reclaimed to make room;
   - reuse of freed nodes;
   - eviction freeing sorted-set members;
-  - full HyperLogLog (4), Bloom (3) and Cuckoo (3) regions: `54000`, nothing created, nothing evicted, freed blocks reused; oversized Bloom and Cuckoo reservations and a full Cuckoo filter are refused;
+  - full HyperLogLog (4), Bloom (3), Cuckoo (3) and Count-Min (3) regions: `54000`, nothing created, nothing evicted, freed blocks reused; oversized Bloom, Cuckoo and Count-Min reservations and a full Cuckoo filter are refused;
   - the same stress run under constant eviction.
 - **Installation checks:**
   - the image preloads pg_kv with its default command;

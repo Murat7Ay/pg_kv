@@ -804,3 +804,91 @@ fn cuckoo_fill_delete_and_region_exhaustion() {
     yes("SELECT kv.del('tl:f')");
     assert_eq!(cuckoo_used(), base);
 }
+
+fn cms_used() -> i64 {
+    one::<i64>("SELECT count_min_sketches FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn cms_basics_and_errors() {
+    let base = cms_used();
+    // 4096-byte blocks here: (4096 - 24) / 4 = 1018 counters.
+    Spi::run("SELECT kv.cms_initbydim('tm:a', 200, 5)").unwrap();
+    raises("kv.cms_initbydim('tm:a', 10, 2)", "duplicate_object");
+    raises("kv.cms_initbydim('tm:big', 1019, 1)", "program_limit_exceeded");
+    Spi::run("SELECT kv.cms_initbydim('tm:max', 1018, 1)").unwrap();
+    raises("kv.cms_initbydim('tm:bad', 0, 5)", "invalid_parameter_value");
+    raises("kv.cms_initbydim('tm:bad', 10, -1)", "invalid_parameter_value");
+    raises("kv.cms_initbyprob('tm:bad', 0, 0.01)", "invalid_parameter_value");
+    raises("kv.cms_initbyprob('tm:bad', 0.01, 1)", "invalid_parameter_value");
+    raises("kv.cms_initbyprob('tm:bad', 'NaN', 0.01)", "invalid_parameter_value");
+    // 0.001 needs width 2000: more than a 4096-byte block holds.
+    raises("kv.cms_initbyprob('tm:big', 0.001, 0.01)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tm:big')"), Some(-2));
+    assert_eq!(one::<i64>("SELECT kv.ttl('tm:bad')"), Some(-2));
+    Spi::run("SELECT kv.cms_initbyprob('tm:p', 0.02, 0.01)").unwrap();
+    yes("SELECT width = 100 AND depth = 7 AND count = 0 AND size_bytes = 4096 FROM kv.cms_info('tm:p')");
+
+    assert_eq!(one::<i64>("SELECT kv.cms_incrby('tm:a', 'x', 3)"), Some(3));
+    assert_eq!(one::<i64>("SELECT kv.cms_incrby('tm:a', 'x', 4)"), Some(7));
+    assert_eq!(one::<i64>("SELECT kv.cms_incrby('tm:a', 'x', 0)"), Some(7));
+    assert_eq!(one::<i64>("SELECT kv.cms_query('tm:a', 'x')"), Some(7));
+    assert_eq!(one::<i64>("SELECT kv.cms_query('tm:a', 'never')"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.cms_query('tm:missing', 'x')"), Some(0));
+    assert_eq!(one::<i64>("SELECT count(*) FROM kv.cms_info('tm:missing')"), Some(0));
+    raises("kv.cms_incrby('tm:missing', 'x', 1)", "undefined_object");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tm:missing')"), Some(-2));
+    raises("kv.cms_incrby('tm:a', 'x', -1)", "invalid_parameter_value");
+    yes("SELECT width = 200 AND depth = 5 AND count = 7 FROM kv.cms_info('tm:a')");
+
+    // Counters do not wrap: 22003 and no change (on an empty sketch).
+    assert_eq!(one::<i64>("SELECT kv.cms_incrby('tm:max', 'y', 4294967290)"), Some(4294967290));
+    raises("kv.cms_incrby('tm:max', 'y', 6)", "numeric_value_out_of_range");
+    raises("kv.cms_incrby('tm:max', 'z', 4294967296)", "numeric_value_out_of_range");
+    assert_eq!(one::<i64>("SELECT kv.cms_query('tm:max', 'y')"), Some(4294967290));
+    yes("SELECT count = 4294967290 FROM kv.cms_info('tm:max')");
+    assert_eq!(one::<i64>("SELECT kv.cms_incrby('tm:max', 'y', 5)"), Some(4294967295));
+    yes("SELECT count = 4294967295 FROM kv.cms_info('tm:max')");
+    verify();
+
+    Spi::run("SELECT kv.set('tm:str', 'v')").unwrap();
+    raises("kv.cms_incrby('tm:str', 'x', 1)", "wrong_object_type");
+    raises("kv.cms_query('tm:str', 'x')", "wrong_object_type");
+    raises("kv.cms_initbydim('tm:str', 10, 2)", "duplicate_object");
+    raises("kv.bf_exists('tm:a', 'x')", "wrong_object_type");
+    raises("kv.get('tm:a')", "wrong_object_type");
+    assert_eq!(cms_used(), base + 3);
+    for k in ["tm:a", "tm:max", "tm:p", "tm:str"] {
+        yes(&format!("SELECT kv.del('{k}')"));
+    }
+    assert_eq!(cms_used(), base);
+    verify();
+}
+
+#[pg_test]
+fn cms_region_exhaustion_and_reclamation() {
+    let base = cms_used();
+    let free = 4 - base;
+    Spi::run(&format!("SELECT kv.cms_initbydim('tn:' || i, 10, 3) FROM generate_series(1, {free}) i")).unwrap();
+    Spi::run(&format!("SELECT kv.cms_incrby('tn:' || i, 'x', i) FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.cms_initbydim('tn:new', 10, 3)", "program_limit_exceeded");
+    raises("kv.cms_initbyprob('tn:new', 0.1, 0.1)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tn:new')"), Some(-2));
+    assert_eq!(
+        one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.cms_query('tn:' || i, 'x') = i")),
+        Some(free),
+        "no live sketch was evicted or overwritten"
+    );
+    Spi::run("SELECT kv.set('tn:1', 'plain')").unwrap();
+    Spi::run("SELECT kv.cms_initbydim('tn:new', 10, 3)").unwrap();
+    yes("SELECT kv.expire('tn:new', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    raises("kv.cms_incrby('tn:new', 'x', 1)", "undefined_object");
+    Spi::run("SELECT kv.cms_initbydim('tn:new', 20, 2)").unwrap();
+    yes("SELECT width = 20 AND depth = 2 AND count = 0 FROM kv.cms_info('tn:new')");
+    assert_eq!(cms_used(), 4);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tn:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    yes("SELECT kv.del('tn:new')");
+    assert_eq!(cms_used(), base);
+}
