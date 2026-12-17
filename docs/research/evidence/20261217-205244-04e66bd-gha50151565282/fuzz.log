@@ -1,0 +1,24 @@
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running `target/x86_64-unknown-linux-gnu/release/hll -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/hll/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/hll`
+#6123	DONE   cov: 130 ft: 465 corp: 113/3873b lim: 213 exec/s: 100 rss: 406Mb
+Done 6123 runs in 61 second(s)
+     Running `target/x86_64-unknown-linux-gnu/release/bloom -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/bloom/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/bloom`
+#335184	DONE   cov: 357 ft: 1835 corp: 327/182Kb lim: 4096 exec/s: 5494 rss: 562Mb
+Done 335184 runs in 61 second(s)
+     Running `target/x86_64-unknown-linux-gnu/release/cuckoo -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/cuckoo/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/cuckoo`
+#65530	DONE   cov: 471 ft: 2558 corp: 457/303Kb lim: 3822 exec/s: 1074 rss: 487Mb
+Done 65530 runs in 61 second(s)
+     Running `target/x86_64-unknown-linux-gnu/release/cms -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/cms/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/cms`
+#343024	DONE   cov: 360 ft: 1761 corp: 292/114Kb lim: 4096 exec/s: 5623 rss: 613Mb
+Done 343024 runs in 61 second(s)
+     Running `target/x86_64-unknown-linux-gnu/release/topk -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/topk/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/topk`
+#25702	DONE   cov: 547 ft: 2842 corp: 424/67Kb lim: 795 exec/s: 421 rss: 488Mb
+Done 25702 runs in 61 second(s)
+     Running `target/x86_64-unknown-linux-gnu/release/bitmap -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/bitmap/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/bitmap`
+#4992161	DONE   cov: 295 ft: 1522 corp: 358/77Kb lim: 4096 exec/s: 81838 rss: 442Mb
+Done 4992161 runs in 61 second(s)
+     Running `target/x86_64-unknown-linux-gnu/release/check -artifact_prefix=/home/runner/work/pg_kv/pg_kv/fuzz/artifacts/check/ -max_total_time=60 -rss_limit_mb=4096 /home/runner/work/pg_kv/pg_kv/fuzz/corpus/check`
+#610233	DONE   cov: 174 ft: 287 corp: 80/6824b lim: 4096 exec/s: 10003 rss: 389Mb
+Done 610233 runs in 61 second(s)

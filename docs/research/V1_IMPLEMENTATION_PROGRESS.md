@@ -31,8 +31,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6F Bitmap | `feat/bitmap` | yes | yes | yes | yes (5576fbf, GitHub Actions run 50144444634) | yes | yes | yes (`main`, 2026-12-17) |
 | T1 fuzz | `feat/fuzz` | yes | yes | yes (stable replay; libFuzzer 10 min per target, no crash) | yes (4c31062, GitHub Actions run 50149615814) | yes | yes | yes (`main`, 2026-12-17) |
 | T2 soak/bench | `feat/soak-bench` | yes | yes | yes (soak 90 s on PG 16 host build) | yes (73c39ef: CI run 50149822856, Benchmark run 50149819393) | yes | yes | yes (`main`, 2026-12-17) |
-| M migration guide | `release/1.0.0` | yes | — | — | — | yes | yes | no |
-| R release 1.0.0 | `release/1.0.0` | yes | yes | yes (PG 16 host: 0.1.0 to 1.0.0 upgrade, catalogs equal a fresh install, functional suites on the updated database) | pending (GitHub Actions) | yes | yes | no |
+| M migration guide | `release/1.0.0` | yes | — | — | — | yes | yes | yes (`main`, 2026-12-17) |
+| R release 1.0.0 | `release/1.0.0` | yes | yes | yes (PG 16 host: 0.1.0 to 1.0.0 upgrade, catalogs equal a fresh install, functional suites on the updated database) | yes (04e66bd, GitHub Actions run 50151565282; rebased tree identical outside docs) | yes | yes | yes (`main`, 2026-12-17, tag `v1.0.0`) |
 
 ## Decisions
 
@@ -334,6 +334,23 @@ passed on PostgreSQL 15-18 (it changes no extension code; the suite is unchanged
   171 104 kB (305 s) to 171 292 kB (1771 s): +188 kB in 25 minutes, so no backend memory growth. `test/soak.sh` now
   takes every sample while the load runs (checked with a 75 s local run: last sample at 63 s, +164 kB). The fix
   touches only the soak script, which CI does not run; the extension and the suite are those of 73c39ef.
+
+### R: release 1.0.0 (GitHub Actions run 50151565282, commit 04e66bd)
+
+Evidence: `docs/research/evidence/20261217-205244-04e66bd-gha50151565282/`. The released
+commit is 04e66bd rebased onto `feat/soak-bench`; `git diff 04e66bd` outside `README.md`,
+`docs/research` and `test/soak.sh` is empty, so the extension, SQL and tests are the
+validated ones.
+
+| Major | Server | Result | pgrx | Build warnings | Upgrade 0.1.0 to 1.0.0 |
+|---|---|---|---:|---:|---|
+| 15 | 15.20 | pass | 49/49 | 0 | catalogs = fresh install (80 functions), 13 suites OK, verify OK |
+| 16 | 16.16 | pass | 49/49 | 0 | catalogs = fresh install (80 functions), 13 suites OK, verify OK |
+| 17 | 17.12 | pass | 49/49 | 0 | catalogs = fresh install (80 functions), 13 suites OK, verify OK |
+| 18 | 18.7 | pass | 49/49 | 0 | catalogs = fresh install (80 functions), 13 suites OK, verify OK |
+
+Fuzz job (stable replay + libFuzzer 60 s per target): passed.
+
 
 ## Parking note (2026-12-17)
 
