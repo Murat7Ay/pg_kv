@@ -26,7 +26,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
 | 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes | yes (2b1c93a, GitHub Actions run 50136024021) | yes | yes | yes (`main`, 2026-12-17) |
 | 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes | yes (f92bae4, GitHub Actions run 50137683555) | yes | yes | yes (`main`, 2026-12-17) |
-| 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 41/41) | pending (GitHub Actions) | yes | yes | no |
+| 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes | yes (ab374fe, GitHub Actions run 50139595866) | yes | yes | yes (`main`, 2026-12-17) |
 | 6E–6F Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
@@ -246,6 +246,23 @@ Every major compiled pg_kv (release and `pg_test` builds, 0 warnings) and ran
 all 37 `#[pg_test]` tests in this run. All pgbench runs: 0 failed transactions.
 Finding fixed during implementation: the draft's unit test
 `add_exists_delete_count` never deleted `i0` and expected an empty filter.
+
+### 6D Count-Min sketch, commit ab374fe — GitHub Actions, 2026-12-17
+
+Evidence: [`evidence/20261217-194314-ab374fe-gha50139595866/`](evidence/20261217-194314-ab374fe-gha50139595866/)
+(run [50139595866](https://github.com/Murat7Ay/pg_kv/actions/runs/50139595866), `workflow_dispatch` on `feat/count-min-sketch`).
+
+| Major | Server | SQL suite (cms.sql incl.) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | HLL concurrent = sequential | Bloom concurrent | Cuckoo concurrent | Count-Min concurrent (sketch total = recorded, exact estimates) | Build warnings |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 41/41 | 20 / 0 | 451 100 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4994 | 3000 / 3000 | 957 542 = 957 542, 100/100 | 0 |
+| 16 | 16.16 | pass | 41/41 | 22 / 0 | 465 875 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4995 | 3000 / 3000 | 978 182 = 978 182, 100/100 | 0 |
+| 17 | 17.12 | pass | 41/41 | 20 / 0 | 479 497 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4996 | 3000 / 3000 | 976 183 = 976 183, 100/100 | 0 |
+| 18 | 18.7 | pass | 41/41 | 20 / 0 | 347 394 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4997 | 3000 / 3000 | 693 799 = 693 799, 100/100 | 0 |
+
+Every major compiled pg_kv (release and `pg_test` builds, 0 warnings) and ran
+all 41 `#[pg_test]` tests. `cms.sql`: 1 000 items of a skewed 20 000-increment
+stream, no underestimate, none past the 0.1 % bound. All pgbench runs: 0
+failed transactions.
 
 ## Parking note (2026-12-17)
 

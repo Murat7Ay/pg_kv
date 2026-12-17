@@ -1,0 +1,126 @@
+##[group]Run ./test/run.sh
+[36;1m./test/run.sh[0m
+shell: /usr/bin/bash -e {0}
+env:
+  PG_MAJOR: 15
+  SERVER_CPUS: 2
+  CLIENT_CPUS: 2
+##[endgroup]
+ Network pg_kv_default  Creating
+ Network pg_kv_default  Created
+ Container pg_kv-pg-1  Creating
+ Container pg_kv-pg-1  Created
+ Container pg_kv-pg-1  Starting
+ Container pg_kv-pg-1  Started
+
+== server: PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1)
+
+== functional: strings
+psql:/test/smoke.sql:7: NOTICE:  extension "pg_kv" does not exist, skipping
+ smoke OK
+
+== functional: rate limiting
+ rate_limit OK
+
+== functional: sorted sets
+psql:/test/zset.sql:167: NOTICE:  ranks and scores of 4492 members match the SQL ground truth
+ zset OK
+
+== functional: hashes
+psql:/test/hash.sql:151: NOTICE:  fields of 9 hashes match the SQL ground truth
+ hash OK
+
+== functional: sets
+psql:/test/set.sql:108: NOTICE:  members of 9 sets match the SQL ground truth
+ set OK
+
+== functional: bytea and jsonb
+ typed OK
+
+== functional: HyperLogLog
+ hll OK
+
+== functional: Bloom filters
+ bloom OK
+
+== functional: Cuckoo filters
+ cuckoo OK
+
+== functional: Count-Min sketches
+psql:/test/cms.sql:120: NOTICE:  estimates of 1000 items match the SQL ground truth within 41 (0 past it)
+ cms OK
+
+== functional: statistics
+psql:/test/stats.sql:74: NOTICE:  role "kv_stats_reader" does not exist, skipping
+ stats OK
+
+== functional: conditional set and locks
+ locks OK
+
+== stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom + Cuckoo + Count-Min mixed (32 clients, 20 s), kv.verify() running concurrently
+concurrent verify runs: 20 ok, 0 failed
+number of failed transactions: 0 (0.000%)
+tps = 49585.890502 (without initial connection time)
+verify: 8666 live entries, invariants OK
+
+== HyperLogLog loses no update under concurrency (32 clients, 10 s, one key)
+number of failed transactions: 0 (0.000%)
+tps = 85360.689045 (without initial connection time)
+concurrent estimate: 4991, sequential estimate: 4991, union: 4991
+
+== Bloom filter loses no update under concurrency (32 clients, 10 s, one filter)
+number of failed transactions: 0 (0.000%)
+tps = 89380.234801 (without initial connection time)
+items present: 5000 of 5000, items counted: 4994
+
+== Cuckoo filter loses no update under concurrency (32 clients, 10 s, one filter)
+number of failed transactions: 0 (0.000%)
+tps = 22281.957078 (without initial connection time)
+cuckoo concurrency: 3000 of 3000 present, 3000 items
+verify: 6541 live entries, invariants OK
+
+== Count-Min sketch loses no update under concurrency (32 clients, 10 s, one sketch)
+number of failed transactions: 0 (0.000%)
+tps = 31791.991887 (without initial connection time)
+count-min concurrency: total 957542 of 957542, 100 of 100 exact, 0 underestimated
+verify: 6642 live entries, invariants OK
+
+== rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)
+number of failed transactions: 0 (0.000%)
+tps = 100737.853719 (without initial connection time)
+allowed calls: 1000
+
+== locks are mutually exclusive under concurrency (32 clients, 10 s, 4 locks)
+number of failed transactions: 0 (0.000%)
+tps = 55538.622505 (without initial connection time)
+lock acquisitions: 451100, violations: 0
+verify: 6547 live entries, invariants OK
+
+== sweeper reclaims every expired entry while writers race with it (16 clients, 5 s)
+number of failed transactions: 0 (0.000%)
+tps = 93063.345891 (without initial connection time)
+entries left after the sweeper: 0
+verify: 0 live entries, invariants OK
+
+== text that is not valid UTF-8 is refused on write and never stored
+NOTICE:  database "kv_ascii" does not exist, skipping
+ encoding OK
+
+== small limits: pool exhaustion, eviction under load
+ limits OK
+number of failed transactions: 0 (0.000%)
+tps = 54591.493097 (without initial connection time)
+verify: 816 live entries, invariants OK
+stats: (816,1024,14762,35928,189946,48320,42553,19,200,1055232,0,0,128,2,18,100,7,100,42553,249,592800,1055232,"2026-12-17 19:38:50.071557+00",2,4,2,3,1,3,1,3)
+
+== image preloads pg_kv with its default command (as Testcontainers and Kubernetes run it)
+CREATE EXTENSION
+shared_preload_libraries = pg_kv, kv.preloaded() = true
+ defaults OK
+
+== CREATE EXTENSION is refused when pg_kv is not preloaded
+NOTICE:  refused as expected: pg_kv must be loaded through shared_preload_libraries
+DO
+pg_kv installed: false
+
+== all tests passed
