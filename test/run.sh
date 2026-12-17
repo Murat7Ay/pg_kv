@@ -40,13 +40,14 @@ step "functional: HyperLogLog";    psql_in "$PG" -q -f /test/hll.sql | grep "hll
 step "functional: Bloom filters";  psql_in "$PG" -q -f /test/bloom.sql | grep "bloom OK"
 step "functional: Cuckoo filters"; psql_in "$PG" -q -f /test/cuckoo.sql | grep "cuckoo OK"
 step "functional: Count-Min sketches"; psql_in "$PG" -q -f /test/cms.sql 2>&1 | grep -E 'match the SQL|cms OK'
+step "functional: Top-K";        psql_in "$PG" -q -f /test/topk.sql 2>&1 | grep -E 'match the SQL|topk OK'
 step "functional: statistics";     psql_in "$PG" -q -f /test/stats.sql | grep "stats OK"
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
-step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom + Cuckoo + Count-Min mixed (32 clients, 20 s), kv.verify() running concurrently"
+step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom + Cuckoo + Count-Min + Top-K mixed (32 clients, 20 s), kv.verify() running concurrently"
 # kv.verify() runs throughout: it holds every shard lock at once and cross-checks
 # the element pools against the containers while the writers wait for it.
-psql_in "$PG" -q -f /test/cms_setup.sql
+psql_in "$PG" -q -f /test/cms_setup.sql -f /test/topk_setup.sql
 ( set +e; v=0; f=0; end=$((SECONDS + 18))
   while [ $SECONDS -lt $end ]; do
     if out=$(psql_in "$PG" -At -c "SELECT kv.verify()" 2>&1); then v=$((v+1)); else f=$((f+1)); echo "$out"; fi
@@ -55,9 +56,9 @@ psql_in "$PG" -q -f /test/cms_setup.sql
   echo "concurrent verify runs: $v ok, $f failed"
   [ "$f" = 0 ] && [ "$v" -gt 0 ] ) &
 VERIFIER=$!
-pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 -D blooms=4 -D cuckoos=4 -D sketches=4 \
+pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 -D blooms=4 -D cuckoos=4 -D sketches=4 -D topks=4 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 -f /test/topk_stress.sql@1 | bench_summary
 wait "$VERIFIER"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 
@@ -104,6 +105,18 @@ echo "count-min concurrency: total $count of $total, $exact of 100 exact, $under
 [ "$count" = "$total" ] && [ "$under" = 0 ] && [ "$exact" = 100 ] || { echo "FAIL: a concurrent Count-Min update was lost"; exit 1; }
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 psql_in "$PG" -q -c "SELECT kv.del('mc-s'), kv.del('mc-total')" -c "SELECT kv.del('mc-t-' || i) FROM generate_series(1, 100) i" >/dev/null
+
+step "Top-K loses no update under concurrency (32 clients, 10 s, one structure)"
+psql_in "$PG" -q -c "SELECT kv.del('tc-k')" -c "SELECT kv.del('tc-t-h' || i) FROM generate_series(1, 5) i" \
+  -c "SELECT kv.topk_reserve('tc-k', 5, 1000, 5)" >/dev/null
+pgbench_in "$PG" -c 32 -j 8 -T 10 -f /test/topk_concurrency.sql | bench_summary
+read -r order within < <(psql_in "$PG" -At -F ' ' -c "SELECT string_agg(item, ',' ORDER BY count DESC),
+  bool_and(count <= kv.get('tc-t-' || item)::bigint AND count >= 0.9 * kv.get('tc-t-' || item)::bigint) FROM kv.topk_list('tc-k')")
+echo "top-k concurrency: top 5 $order, counts within 10 % below the truth: $within"
+psql_in "$PG" -At -c "SELECT string_agg(l.item || ' ' || l.count || '/' || kv.get('tc-t-' || l.item), ', ' ORDER BY l.count DESC) FROM kv.topk_list('tc-k') l"
+[ "$order" = "h1,h2,h3,h4,h5" ] && [ "$within" = t ] || { echo "FAIL: the concurrent Top-K lost updates"; exit 1; }
+psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
+psql_in "$PG" -q -c "SELECT kv.del('tc-k')" -c "SELECT kv.del('tc-t-h' || i) FROM generate_series(1, 5) i" >/dev/null
 
 step "rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)"
 psql_in "$PG" -q -c "SELECT kv.del('rl-conc'), kv.del('rl-conc-allowed')" >/dev/null
@@ -157,12 +170,13 @@ run_server "$SMALL" postgres -c shared_preload_libraries=pg_kv -c pg_kv.max_entr
   -c pg_kv.max_hyperloglogs=4 \
   -c pg_kv.max_bloom_filters=3 -c pg_kv.bloom_filter_bytes=1024 \
   -c pg_kv.max_cuckoo_filters=3 -c pg_kv.cuckoo_filter_bytes=2048 \
-  -c pg_kv.max_count_min_sketches=3 -c pg_kv.count_min_sketch_bytes=1024 -c pg_kv.sweep_interval_ms=50
+  -c pg_kv.max_count_min_sketches=3 -c pg_kv.count_min_sketch_bytes=1024 \
+  -c pg_kv.max_topk=3 -c pg_kv.topk_bytes=2048 -c pg_kv.sweep_interval_ms=50
 psql_in "$SMALL" -q -f /test/limits.sql | tail -2 | head -1
-psql_in "$SMALL" -q -f /test/cms_setup.sql
-pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 -D blooms=2 -D cuckoos=2 -D sketches=2 \
+psql_in "$SMALL" -q -f /test/cms_setup.sql -f /test/topk_setup.sql
+pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 -D blooms=2 -D cuckoos=2 -D sketches=2 -D topks=2 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 -f /test/topk_stress.sql@1 | bench_summary
 psql_in "$SMALL" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'" \
                      -c "SELECT 'stats: ' || row(s.*)::text FROM kv.stats() s"
 

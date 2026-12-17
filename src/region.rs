@@ -17,7 +17,7 @@
 use std::mem::size_of;
 use std::ptr;
 
-use crate::store::{align_up, KIND_BLOOM, KIND_CMS, KIND_CUCKOO, KIND_HLL};
+use crate::store::{align_up, KIND_BLOOM, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_TOPK};
 
 /// The structure types that live in regions, in tranche-lock order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,12 +26,13 @@ pub enum RegionKind {
     Bloom = 1,
     Cuckoo = 2,
     CountMin = 3,
+    Topk = 4,
 }
 
-pub const N_REGIONS: usize = 4;
+pub const N_REGIONS: usize = 5;
 
 impl RegionKind {
-    pub const ALL: [RegionKind; N_REGIONS] = [RegionKind::Hll, RegionKind::Bloom, RegionKind::Cuckoo, RegionKind::CountMin];
+    pub const ALL: [RegionKind; N_REGIONS] = [RegionKind::Hll, RegionKind::Bloom, RegionKind::Cuckoo, RegionKind::CountMin, RegionKind::Topk];
 
     pub fn index(self) -> usize {
         self as usize
@@ -44,6 +45,7 @@ impl RegionKind {
             RegionKind::Bloom => KIND_BLOOM,
             RegionKind::Cuckoo => KIND_CUCKOO,
             RegionKind::CountMin => KIND_CMS,
+            RegionKind::Topk => KIND_TOPK,
         }
     }
 
@@ -59,6 +61,7 @@ impl RegionKind {
             RegionKind::Bloom => "Bloom filter",
             RegionKind::Cuckoo => "Cuckoo filter",
             RegionKind::CountMin => "Count-Min sketch",
+            RegionKind::Topk => "Top-K",
         }
     }
 
@@ -69,6 +72,7 @@ impl RegionKind {
             RegionKind::Bloom => "pg_kv.max_bloom_filters",
             RegionKind::Cuckoo => "pg_kv.max_cuckoo_filters",
             RegionKind::CountMin => "pg_kv.max_count_min_sketches",
+            RegionKind::Topk => "pg_kv.max_topk",
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::list::{self, LNode, ListVal};
 use crate::region::{BlockRef, Region, RegionGeom, RegionKind, N_REGIONS};
 use crate::zset::ZNode;
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0009;
+pub const MAGIC: u64 = 0x7067_6b76_0000_000a;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 /// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
@@ -55,7 +55,9 @@ pub const KIND_BLOOM: u32 = 9;
 pub const KIND_CUCKOO: u32 = 10;
 /// A Count-Min sketch (`kv.cms_incrby`): a `BlockRef` into the Count-Min region.
 pub const KIND_CMS: u32 = 11;
-pub const KIND_MAX: u32 = KIND_CMS;
+/// A Top-K (`kv.topk_add`): a `BlockRef` into the Top-K region.
+pub const KIND_TOPK: u32 = 12;
+pub const KIND_MAX: u32 = KIND_TOPK;
 
 #[repr(C)]
 pub struct Header {
@@ -321,6 +323,8 @@ pub enum KvError {
     /// A Cuckoo filter found no free slot for an item within its relocation
     /// limit (the filter holds this many items); nothing changed.
     NoFreeSlot(RegionKind, u64),
+    /// An item longer than the structure stores (bytes, limit).
+    ItemTooLong(RegionKind, usize, usize),
     NotInteger,
     Overflow,
     /// The element pool of this container type has no free node.
@@ -361,6 +365,11 @@ impl KvError {
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 format!("pg_kv: the {} is full: it holds the {cap} items it was reserved for", r.name()),
                 Some("Reserve a larger one under a new key; filters do not grow, so their error rate stays as configured."),
+            ),
+            KvError::ItemTooLong(r, len, max) => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!("pg_kv: item is {len} bytes; this {} stores items of at most {max} bytes", r.name()),
+                Some("The item size is fixed when the structure is created (pg_kv.max_topk_item_bytes)."),
             ),
             KvError::NoFreeSlot(r, items) => raise(
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,

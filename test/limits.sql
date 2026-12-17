@@ -287,4 +287,27 @@ BEGIN
   ASSERT (SELECT count_min_sketches FROM kv.stats()) = 0, 'flush frees every block';
 END $$;
 
+-- Top-K region (pg_kv.max_topk = 3, 2048-byte blocks): a full region refuses
+-- new structures, an oversized one is refused, nothing is evicted.
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  BEGIN PERFORM kv.topk_reserve('T0', 10, 200, 1); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  FOR i IN 1..3 LOOP PERFORM kv.topk_reserve('T' || i, 3, 20, 3); PERFORM kv.topk_incrby('T' || i, 'x', i); END LOOP;
+  ASSERT (SELECT topks = 3 AND topk_capacity = 3 FROM kv.stats());
+  BEGIN PERFORM kv.topk_reserve('T4', 2); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT kv.ttl('T4') = -2 AND kv.ttl('T0') = -2, 'nothing was created';
+  FOR i IN 1..3 LOOP
+    ASSERT (SELECT count = i FROM kv.topk_list('T' || i) WHERE item = 'x'), 'no live Top-K was evicted';
+  END LOOP;
+  PERFORM kv.del('T3');
+  PERFORM kv.topk_reserve('T4', 2);
+  ASSERT kv.topk_add('T4', 'x') = ARRAY[NULL]::text[] AND kv.topk_query('T4', 'x'), 'a freed block is reused';
+  PERFORM kv.verify();
+  PERFORM kv.flush();
+  ASSERT (SELECT topks FROM kv.stats()) = 0, 'flush frees every block';
+END $$;
+
 SELECT 'limits OK' AS result;

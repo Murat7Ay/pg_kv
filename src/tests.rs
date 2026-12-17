@@ -892,3 +892,104 @@ fn cms_region_exhaustion_and_reclamation() {
     yes("SELECT kv.del('tn:new')");
     assert_eq!(cms_used(), base);
 }
+
+fn topk_used() -> i64 {
+    one::<i64>("SELECT topks FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn topk_basics_and_errors() {
+    let base = topk_used();
+    // 8192-byte blocks, 16-byte items here: 40 + 8 x width x depth + k x 32 bytes.
+    Spi::run("SELECT kv.topk_reserve('tt:a', 3, 50, 4, 0.9)").unwrap();
+    yes("SELECT k = 3 AND width = 50 AND depth = 4 AND decay = 0.9 AND items = 0 AND item_bytes = 16 \
+         AND size_bytes = 8192 FROM kv.topk_info('tt:a')");
+    Spi::run("SELECT kv.topk_reserve('tt:d', 5)").unwrap();
+    yes("SELECT k = 5 AND width = 8 AND depth = 7 AND decay = 0.9 FROM kv.topk_info('tt:d')");
+    raises("kv.topk_reserve('tt:a', 3)", "duplicate_object");
+    raises("kv.topk_reserve('tt:big', 10, 1000, 2)", "program_limit_exceeded");
+    raises("kv.topk_reserve('tt:big', 300, 8, 7)", "program_limit_exceeded");
+    raises("kv.topk_reserve('tt:bad', 0)", "invalid_parameter_value");
+    raises("kv.topk_reserve('tt:bad', 3, 0, 4)", "invalid_parameter_value");
+    raises("kv.topk_reserve('tt:bad', 3, 8, -1)", "invalid_parameter_value");
+    raises("kv.topk_reserve('tt:bad', 3, 8, 7, 0)", "invalid_parameter_value");
+    raises("kv.topk_reserve('tt:bad', 3, 8, 7, 1.5)", "invalid_parameter_value");
+    raises("kv.topk_reserve('tt:bad', 3, 8, 7, 'NaN')", "invalid_parameter_value");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tt:big')"), Some(-2));
+    assert_eq!(one::<i64>("SELECT kv.ttl('tt:bad')"), Some(-2));
+
+    yes("SELECT kv.topk_add('tt:a', 'x', 'y', 'x') = ARRAY[NULL, NULL, NULL]::text[]");
+    yes("SELECT kv.topk_incrby('tt:a', 'z', 5) IS NULL");
+    yes("SELECT kv.topk_query('tt:a', 'x') AND kv.topk_query('tt:a', 'z') AND NOT kv.topk_query('tt:a', 'nope')");
+    yes("SELECT array_agg(item || '=' || count ORDER BY count DESC, item) = ARRAY['z=5', 'x=2', 'y=1'] \
+         FROM kv.topk_list('tt:a')");
+    // w (3) beats y (1), the minimum of a full heap: y is expelled.
+    yes("SELECT kv.topk_incrby('tt:a', 'w', 3) = 'y'");
+    no("SELECT kv.topk_query('tt:a', 'y')");
+    yes("SELECT items = 3 FROM kv.topk_info('tt:a')");
+    raises("kv.topk_add('tt:a', 'an-item-of-17-byt')", "program_limit_exceeded");
+    raises("kv.topk_add('tt:a', 'ok', NULL)", "null_value_not_allowed");
+    raises("kv.topk_incrby('tt:a', 'x', 0)", "invalid_parameter_value");
+    raises("kv.topk_incrby('tt:a', 'x', 100001)", "invalid_parameter_value");
+    raises("kv.topk_add('tt:missing', 'x')", "undefined_object");
+    raises("kv.topk_incrby('tt:missing', 'x', 1)", "undefined_object");
+    no("SELECT kv.topk_query('tt:missing', 'x')");
+    assert_eq!(one::<i64>("SELECT count(*) FROM kv.topk_list('tt:missing')"), Some(0));
+    assert_eq!(one::<i64>("SELECT count(*) FROM kv.topk_info('tt:missing')"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.ttl('tt:missing')"), Some(-2));
+    verify();
+
+    Spi::run("SELECT kv.set('tt:str', 'v')").unwrap();
+    raises("kv.topk_add('tt:str', 'x')", "wrong_object_type");
+    raises("kv.topk_query('tt:str', 'x')", "wrong_object_type");
+    raises("kv.topk_reserve('tt:str', 3)", "duplicate_object");
+    raises("kv.cms_query('tt:a', 'x')", "wrong_object_type");
+    raises("kv.get('tt:a')", "wrong_object_type");
+    assert_eq!(topk_used(), base + 2);
+    for k in ["tt:a", "tt:d", "tt:str"] {
+        yes(&format!("SELECT kv.del('{k}')"));
+    }
+    assert_eq!(topk_used(), base);
+    verify();
+}
+
+#[pg_test]
+fn topk_heavy_hitters_and_region_exhaustion() {
+    let base = topk_used();
+    // h1..h4 with weights 400..100 among 2000 items seen once.
+    Spi::run("SELECT kv.topk_reserve('tu:h', 4, 100, 5)").unwrap();
+    Spi::run(
+        "SELECT kv.topk_add('tu:h', VARIADIC ARRAY(SELECT 'h' || j FROM generate_series(1, 4) j WHERE r < 500 - 100 * j) \
+                || ARRAY['l' || (2 * r), 'l' || (2 * r + 1)]) \
+         FROM generate_series(0, 999) r",
+    )
+    .unwrap();
+    yes("SELECT array_agg(item ORDER BY count DESC, item) = ARRAY['h1', 'h2', 'h3', 'h4'] FROM kv.topk_list('tu:h')");
+    yes("SELECT bool_and(count <= 500 - 100 * substr(item, 2)::int AND count * 10 >= (500 - 100 * substr(item, 2)::int) * 9) \
+         FROM kv.topk_list('tu:h')");
+    verify();
+
+    let free = 4 - topk_used();
+    Spi::run(&format!("SELECT kv.topk_reserve('tu:' || i, 2) FROM generate_series(1, {free}) i")).unwrap();
+    Spi::run(&format!("SELECT kv.topk_add('tu:' || i, 'x') FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.topk_reserve('tu:new', 2)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tu:new')"), Some(-2));
+    assert_eq!(
+        one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.topk_query('tu:' || i, 'x')")),
+        Some(free),
+        "no live Top-K was evicted or overwritten"
+    );
+    Spi::run("SELECT kv.set('tu:1', 'plain')").unwrap();
+    Spi::run("SELECT kv.topk_reserve('tu:new', 2)").unwrap();
+    yes("SELECT kv.expire('tu:new', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    raises("kv.topk_add('tu:new', 'x')", "undefined_object");
+    Spi::run("SELECT kv.topk_reserve('tu:new', 3, 10, 2)").unwrap();
+    yes("SELECT k = 3 AND items = 0 FROM kv.topk_info('tu:new')");
+    assert_eq!(topk_used(), 4);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tu:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    yes("SELECT kv.del('tu:new')");
+    yes("SELECT kv.del('tu:h')");
+    assert_eq!(topk_used(), base);
+}

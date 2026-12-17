@@ -204,7 +204,9 @@ DECLARE
              + current_setting('pg_kv.max_cuckoo_filters')::bigint
                * (ceil(current_setting('pg_kv.cuckoo_filter_bytes')::int / 8.0) * 8 + 4)
              + current_setting('pg_kv.max_count_min_sketches')::bigint
-               * (ceil(current_setting('pg_kv.count_min_sketch_bytes')::int / 8.0) * 8 + 4);
+               * (ceil(current_setting('pg_kv.count_min_sketch_bytes')::int / 8.0) * 8 + 4)
+             + current_setting('pg_kv.max_topk')::bigint
+               * (ceil(current_setting('pg_kv.topk_bytes')::int / 8.0) * 8 + 4);
   exact bigint;
   readme numeric;
   actual bigint := (SELECT shmem_bytes FROM kv.stats());

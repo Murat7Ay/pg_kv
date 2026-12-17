@@ -27,7 +27,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes | yes (2b1c93a, GitHub Actions run 50136024021) | yes | yes | yes (`main`, 2026-12-17) |
 | 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes | yes (f92bae4, GitHub Actions run 50137683555) | yes | yes | yes (`main`, 2026-12-17) |
 | 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes | yes (ab374fe, GitHub Actions run 50139595866) | yes | yes | yes (`main`, 2026-12-17) |
-| 6E–6F Top-K, Bitmap | — | no (D8 approved) | | | | | | |
+| 6E Top-K | `feat/topk` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 45/45) | pending (GitHub Actions) | yes | yes | no |
+| 6F Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -284,6 +285,12 @@ Steps 1 and 2 were done in the cloud session (results above).
 Decision taken 2026-12-17 (6D, Redis behaviour): `kv.cms_incrby` on a missing key raises
 `42704` (undefined_object) instead of creating a sketch, because a sketch's dimensions are
 a choice; `kv.cms_query` on a missing key returns 0.
+
+Decision taken 2026-12-17 (6E): `kv.topk_add` / `kv.topk_incrby` on a missing key raise
+`42704`, as `kv.cms_incrby` does (Redis behaviour). Top-K items are bounded by
+`pg_kv.max_topk_item_bytes` (default 64), fixed per structure at reserve time.
+`kv.stats()` became a SQL function over `kv._stats_base()` and `kv._stats_regions()`
+because pgrx returns at most 32 columns from one function; columns and order unchanged.
 
 Decision recorded 2026-12-17: `kv.bf_reserve` on an existing key of any kind raises
 `42710` (duplicate_object), as Redis' "item exists" (user confirmed).

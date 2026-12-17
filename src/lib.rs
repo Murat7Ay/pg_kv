@@ -19,6 +19,7 @@ mod lock;
 mod pool;
 mod region;
 mod set;
+mod topk;
 mod store;
 mod zset;
 
@@ -36,7 +37,7 @@ use pool::Pool;
 use region::{BlockRef, RegionKind, N_REGIONS};
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_BLOOM, KIND_BYTES, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_BLOOM, KIND_BYTES, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_TOPK, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -65,6 +66,9 @@ static MAX_CUCKOO_FILTERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static CUCKOO_FILTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(16384);
 static MAX_COUNT_MIN_SKETCHES: GucSetting<i32> = GucSetting::<i32>::new(0);
 static COUNT_MIN_SKETCH_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65536);
+static MAX_TOPK: GucSetting<i32> = GucSetting::<i32>::new(0);
+static TOPK_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65536);
+static MAX_TOPK_ITEM_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -89,6 +93,7 @@ fn geometry() -> Geometry {
             (MAX_BLOOM_FILTERS.get(), BLOOM_FILTER_BYTES.get() as usize),
             (MAX_CUCKOO_FILTERS.get(), CUCKOO_FILTER_BYTES.get() as usize),
             (MAX_COUNT_MIN_SKETCHES.get(), COUNT_MIN_SKETCH_BYTES.get() as usize),
+            (MAX_TOPK.get(), TOPK_BYTES.get() as usize),
         ],
     })
 }
@@ -667,6 +672,32 @@ fn cms_create(key: &str, width: u64, depth: u64) {
     block_write(key, RegionKind::CountMin, Some(&init), true, |_, _| Ok(()));
 }
 
+/// Adds each `(item, increment)` in order to the Top-K under `key`; one
+/// expelled item (or None) per pair. 42704 when the key does not exist, 54000
+/// for an item longer than the structure's item size.
+fn topk_add_all(key: &str, items: &[(&str, u32)]) -> Vec<Option<String>> {
+    let kv = kv();
+    check_region_enabled(&kv, RegionKind::Topk);
+    let r = block_write(key, RegionKind::Topk, None, false, |b, _| {
+        let max = topk::header(b).item_bytes as usize;
+        if let Some((item, _)) = items.iter().find(|(i, _)| i.len() > max) {
+            return Err(KvError::ItemTooLong(RegionKind::Topk, item.len(), max));
+        }
+        Ok(items.iter().map(|(item, by)| topk::add(b, item.as_bytes(), *by)).collect::<Vec<_>>())
+    });
+    let Some(expelled) = r else {
+        raise(
+            ERRCODE_UNDEFINED_OBJECT,
+            "pg_kv: Top-K does not exist",
+            Some("Create it with kv.topk_reserve."),
+        )
+    };
+    expelled
+        .into_iter()
+        .map(|e| e.map(|v| String::from_utf8(v).unwrap_or_else(|_| KvError::BadEncoding.raise())))
+        .collect()
+}
+
 /// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -682,6 +713,7 @@ fn kind_name(kind: u32) -> &'static str {
         KIND_BLOOM => "bloom",
         KIND_CUCKOO => "cuckoo",
         KIND_CMS => "count_min",
+        KIND_TOPK => "topk",
         _ => "unknown",
     }
 }
@@ -909,6 +941,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
                 RegionKind::Bloom => bloom::check(block),
                 RegionKind::Cuckoo => cuckoo::check(block),
                 RegionKind::CountMin => cms::check(block),
+                RegionKind::Topk => topk::check(block),
             };
             if let Err(e) = check {
                 return Some(format!("{} in slot {i}: {e}", r.name()));
@@ -1837,6 +1870,110 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
         TableIterator::new(row)
     }
 
+    // ------------------------------------------------------------------ Top-K
+
+    /// Creates an empty Top-K keeping the `k` heaviest items (Redis'
+    /// TOPK.RESERVE; HeavyKeeper with `depth` rows of `width` buckets and
+    /// decay `decay`). Items may be up to `pg_kv.max_topk_item_bytes` long.
+    /// 42710 when the key exists; 54000 when it needs more than
+    /// `pg_kv.topk_bytes` or every Top-K block is in use; 22023 for a
+    /// parameter below 1 or a decay outside (0, 1].
+    #[pg_extern]
+    fn topk_reserve(
+        key: &str,
+        k: i32,
+        width: default!(i32, 8),
+        depth: default!(i32, 7),
+        decay: default!(f64, 0.9),
+    ) {
+        let kv = super::kv();
+        check_region_enabled(&kv, RegionKind::Topk);
+        if k < 1 || width < 1 || depth < 1 {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: k, width and depth must be at least 1", None);
+        }
+        if !(decay > 0.0 && decay <= 1.0) {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: decay must be in (0, 1]", None);
+        }
+        let block = kv.region(RegionKind::Topk).g.block_size;
+        let item_bytes = MAX_TOPK_ITEM_BYTES.get() as u32;
+        let (k, width, depth) = (k as u32, width as u32, depth as u32);
+        let needed = topk::needed_bytes(k as u64, width as u64, depth as u64, item_bytes);
+        if needed > block as u64 {
+            raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "pg_kv: a Top-K of {k} items with {width} x {depth} buckets needs {needed} bytes; pg_kv.topk_bytes is {block}"
+                ),
+                Some("Each bucket takes 8 bytes and each of the k items 12 + pg_kv.max_topk_item_bytes (rounded up to 8); raise pg_kv.topk_bytes (requires a restart) or reduce the parameters."),
+            );
+        }
+        let init = move |b: &mut [u8]| topk::init(b, k, width, depth, decay, item_bytes);
+        block_write(key, RegionKind::Topk, Some(&init), true, |_, _| Ok(()));
+    }
+
+    /// Adds one occurrence of each item, in order (Redis' TOPK.ADD); for each,
+    /// the item it expelled from the top-k, or NULL. 42704 when the key does
+    /// not exist; 54000 for an item longer than the structure's item size.
+    #[pg_extern]
+    fn topk_add(key: &str, items: VariadicArray<'_, &str>) -> Vec<Option<String>> {
+        let items: Vec<(&str, u32)> =
+            items.iter().map(|e| (e.unwrap_or_else(|| null_argument("item")), 1)).collect();
+        topk_add_all(key, &items)
+    }
+
+    /// Adds `increment` (1 to 100 000) occurrences of `item` (Redis'
+    /// TOPK.INCRBY); the item it expelled from the top-k, or NULL.
+    #[pg_extern]
+    fn topk_incrby(key: &str, item: &str, increment: i64) -> Option<String> {
+        if !(1..=topk::MAX_INCREMENT as i64).contains(&increment) {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: increment must be between 1 and 100000", None);
+        }
+        topk_add_all(key, &[(item, increment as u32)]).pop().flatten()
+    }
+
+    /// True if `item` is one of the top-k items (Redis' TOPK.QUERY); false
+    /// for a missing key.
+    #[pg_extern]
+    fn topk_query(key: &str, item: &str) -> bool {
+        block_read(key, RegionKind::Topk, |b| Ok(topk::query(b, item.as_bytes()))).unwrap_or(false)
+    }
+
+    /// The top-k items with their estimated counts, heaviest first (Redis'
+    /// TOPK.LIST WITHCOUNT); no rows for a missing key.
+    #[pg_extern]
+    fn topk_list(key: &str) -> TableIterator<'static, (name!(item, String), name!(count, i64))> {
+        let rows = block_read(key, RegionKind::Topk, |b| Ok(topk::list(b))).unwrap_or_default();
+        let rows: Vec<(String, i64)> = rows
+            .into_iter()
+            .map(|(i, c)| (String::from_utf8(i).unwrap_or_else(|_| KvError::BadEncoding.raise()), c as i64))
+            .collect();
+        TableIterator::new(rows)
+    }
+
+    /// The structure's parameters (Redis' TOPK.INFO); no row for a missing key.
+    #[pg_extern]
+    fn topk_info(
+        key: &str,
+    ) -> TableIterator<
+        'static,
+        (
+            name!(k, i32),
+            name!(width, i32),
+            name!(depth, i32),
+            name!(decay, f64),
+            name!(items, i32),
+            name!(item_bytes, i32),
+            name!(size_bytes, i64),
+        ),
+    > {
+        let block = super::kv().region(RegionKind::Topk).g.block_size as i64;
+        let row = block_read(key, RegionKind::Topk, |b| {
+            let h = topk::header(b);
+            Ok((h.k as i32, h.width as i32, h.depth as i32, h.decay, h.heap_len as i32, h.item_bytes as i32, block))
+        });
+        TableIterator::new(row)
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -1964,12 +2101,11 @@ $$;
         acc.live
     }
 
-    /// Counters, gauges and capacities in one row. Columns are only ever
-    /// appended, so `SELECT *` consumers keep working across versions.
-    /// Counters (hits .. lock_rejections, expired_reclaimed, sweeper_runs) are
-    /// cumulative since `stats_reset`; the rest are current values.
+    /// The first columns of `kv.stats()` (through `stats_reset`). `kv.stats()`
+    /// joins this row with `kv._stats_regions()`: pgrx returns at most 32
+    /// columns from one function.
     #[pg_extern]
-    fn stats() -> TableIterator<
+    fn _stats_base() -> TableIterator<
         'static,
         (
             name!(entries, i64),
@@ -1995,14 +2131,6 @@ $$;
             name!(memory_used, i64),
             name!(memory_total, i64),
             name!(stats_reset, Option<TimestampWithTimeZone>),
-            name!(hyperloglogs, i64),
-            name!(hyperloglog_capacity, i64),
-            name!(bloom_filters, i64),
-            name!(bloom_filter_capacity, i64),
-            name!(cuckoo_filters, i64),
-            name!(cuckoo_filter_capacity, i64),
-            name!(count_min_sketches, i64),
-            name!(count_min_sketch_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -2052,6 +2180,30 @@ $$;
             memory_used(&kv, entries, zset_members, hash_fields, set_members, &blocks),
             kv.g.total as i64,
             timestamptz(h.stats_reset.load(Relaxed)),
+        ))
+    }
+
+    /// The probabilistic-region columns of `kv.stats()`: blocks in use and
+    /// region size, per type, in `RegionKind` order.
+    #[pg_extern]
+    fn _stats_regions() -> TableIterator<
+        'static,
+        (
+            name!(hyperloglogs, i64),
+            name!(hyperloglog_capacity, i64),
+            name!(bloom_filters, i64),
+            name!(bloom_filter_capacity, i64),
+            name!(cuckoo_filters, i64),
+            name!(cuckoo_filter_capacity, i64),
+            name!(count_min_sketches, i64),
+            name!(count_min_sketch_capacity, i64),
+            name!(topks, i64),
+            name!(topk_capacity, i64),
+        ),
+    > {
+        let kv = super::kv();
+        let blocks = region_used(&kv);
+        TableIterator::once((
             blocks[RegionKind::Hll.index()],
             kv.region(RegionKind::Hll).g.blocks as i64,
             blocks[RegionKind::Bloom.index()],
@@ -2060,8 +2212,55 @@ $$;
             kv.region(RegionKind::Cuckoo).g.blocks as i64,
             blocks[RegionKind::CountMin.index()],
             kv.region(RegionKind::CountMin).g.blocks as i64,
+            blocks[RegionKind::Topk.index()],
+            kv.region(RegionKind::Topk).g.blocks as i64,
         ))
     }
+
+    extension_sql!(
+        r#"
+CREATE FUNCTION kv.stats() RETURNS TABLE (
+  entries bigint,
+  capacity bigint,
+  hits bigint,
+  misses bigint,
+  sets bigint,
+  evictions bigint,
+  expired bigint,
+  zset_members bigint,
+  zset_capacity bigint,
+  shmem_bytes bigint,
+  locks bigint,
+  locks_fullest_shard bigint,
+  lock_capacity_per_shard bigint,
+  lock_rejections bigint,
+  hash_fields bigint,
+  hash_capacity bigint,
+  set_members bigint,
+  set_capacity bigint,
+  expired_reclaimed bigint,
+  sweeper_runs bigint,
+  memory_used bigint,
+  memory_total bigint,
+  stats_reset timestamptz,
+  hyperloglogs bigint,
+  hyperloglog_capacity bigint,
+  bloom_filters bigint,
+  bloom_filter_capacity bigint,
+  cuckoo_filters bigint,
+  cuckoo_filter_capacity bigint,
+  count_min_sketches bigint,
+  count_min_sketch_capacity bigint,
+  topks bigint,
+  topk_capacity bigint
+) LANGUAGE sql VOLATILE PARALLEL UNSAFE
+  BEGIN ATOMIC SELECT * FROM kv._stats_base() b, kv._stats_regions() r; END;
+COMMENT ON FUNCTION kv.stats() IS
+  'Counters, gauges and capacities in one row. Columns are only ever appended, so SELECT * consumers keep working across versions. Counters (hits .. lock_rejections, expired_reclaimed, sweeper_runs) are cumulative since stats_reset; the rest are current values.';
+"#,
+        name = "stats_wrapper",
+        requires = [_stats_base, _stats_regions],
+    );
 
     /// One row per kind of key: how many keys, how many container elements
     /// (sorted-set members, hash fields, set members) and the bytes they hold
@@ -2366,6 +2565,30 @@ pub extern "C-unwind" fn _PG_init() {
         1 << 26,
     );
     define_int(
+        c"pg_kv.max_topk",
+        c"Number of Top-K structures (kv.topk_reserve) the server can hold (0 disables them).",
+        c"Each takes a preallocated block of pg_kv.topk_bytes; creating one fails with 54000 when all are in use.",
+        &MAX_TOPK,
+        0,
+        1 << 20,
+    );
+    define_int(
+        c"pg_kv.topk_bytes",
+        c"Size of every Top-K block in bytes, its header included.",
+        c"A Top-K needs 40 + 8 x width x depth + k x (12 + pg_kv.max_topk_item_bytes, rounded up to 8) bytes.",
+        &TOPK_BYTES,
+        64,
+        1 << 26,
+    );
+    define_int(
+        c"pg_kv.max_topk_item_bytes",
+        c"Largest item a Top-K stores, in bytes.",
+        c"Fixed for a structure when kv.topk_reserve creates it; a longer item fails with 54000.",
+        &MAX_TOPK_ITEM_BYTES,
+        1,
+        4096,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -2416,6 +2639,9 @@ pub mod pg_test {
             "pg_kv.cuckoo_filter_bytes=4096",
             "pg_kv.max_count_min_sketches=4",
             "pg_kv.count_min_sketch_bytes=4096",
+            "pg_kv.max_topk=4",
+            "pg_kv.topk_bytes=8192",
+            "pg_kv.max_topk_item_bytes=16",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }
