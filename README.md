@@ -2,7 +2,7 @@
 
 **A Redis-style key/value cache inside PostgreSQL shared memory: no WAL, no MVCC bloat, enforced TTL.**
 
-> Status: **v0.1.0, an early release.** Tested on PostgreSQL 15–18. Not production ready yet; feedback welcome.
+> Status: **v1.0.0.** Tested on PostgreSQL 15–18. Upgrading from 0.1.0, or moving from Redis or an `UNLOGGED` table: read the [migration guide](docs/MIGRATION.md) and its mandatory warnings first.
 
 > [!WARNING]
 > - **KV OPERATIONS ARE NOT TRANSACTIONAL. ROLLBACK DOES NOT UNDO KV OPERATIONS.**

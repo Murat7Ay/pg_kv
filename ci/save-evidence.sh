@@ -10,6 +10,7 @@ src=${1:?usage: ci/save-evidence.sh ci/results/<run>}
 dst=docs/research/evidence/$(basename "$src")
 mkdir -p "$dst"
 cp "$src"/report.md "$src"/test-pg*.log "$dst"/
+cp "$src"/upgrade-pg*.log "$dst"/ 2>/dev/null || true
 for f in "$src"/pgrx-test-pg*.log; do
   [ -e "$f" ] || continue
   out="$dst/$(basename "$f")"

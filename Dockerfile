@@ -54,6 +54,8 @@ ARG PG_MAJOR
 WORKDIR /src
 COPY Cargo.toml Cargo.lock pg_kv.control ./
 COPY src ./src
+# Upgrade scripts (pg_kv--<from>--<to>.sql); cargo pgrx package ships them.
+COPY sql ./sql
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=pg_kv-target-${PG_MAJOR} \
     cargo pgrx package \

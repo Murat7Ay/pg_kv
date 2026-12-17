@@ -1,6 +1,6 @@
 [package]
 name = "pg_kv"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Redis-style key/value cache in PostgreSQL shared memory: no WAL, no MVCC bloat, enforced TTL"
 license = "PostgreSQL"

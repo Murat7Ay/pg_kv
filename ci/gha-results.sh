@@ -29,9 +29,10 @@ while IFS=$'\t' read -r id name concl started completed; do
   MAJORS+=" $pg"
   # Strip the runner's timestamps; split the log at the workflow's steps.
   gh api "repos/$REPO/actions/jobs/$id/logs" | sed -E 's/^[0-9T:.-]+Z //' >"$OUT/job-pg$pg.log"
-  awk -v b="$OUT/build-pg$pg.log" -v t="$OUT/test-pg$pg.log" -v p="$OUT/pgrx-test-pg$pg.log" '
-    /^##\[group\]Run docker\/build-push-action/ { n++; f = (n == 1 ? b : p) }
+  awk -v b="$OUT/build-pg$pg.log" -v t="$OUT/test-pg$pg.log" -v p="$OUT/pgrx-test-pg$pg.log" -v u="$OUT/upgrade-pg$pg.log" '
+    /^##\[group\]Run docker\/build-push-action/ { n++; f = (n == 1 ? b : n == 2 ? p : "") }
     /^##\[group\]Run \.\/test\/run\.sh/ { f = t }
+    /^##\[group\]Run \.\/test\/upgrade\.sh/ { f = u }
     /^##\[group\]Run docker compose logs/ { f = "" }
     f { print > f }' "$OUT/job-pg$pg.log"
   RESULT[$pg]=$([ "$concl" = success ] && echo passed || echo "$concl")

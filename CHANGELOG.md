@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## v1.0.0 (2026-12-17)
+
+Upgrading from 0.1.0 needs a restart, which empties the cache, and `ALTER EXTENSION pg_kv UPDATE` in every database that has the extension. Views over `kv.stats()` must be dropped first. Read [docs/MIGRATION.md](docs/MIGRATION.md) and its mandatory warnings before upgrading.
+
+### Upgrade
+
+- `pg_kv--0.1.0--1.0.0.sql`: creates the new functions, recreates `kv.stats()` with its new columns (the 0.1.0 columns keep their names and order) and keeps the 0.1.0 privileges. There is no downgrade script.
+- `test/upgrade.sh`, in CI on PostgreSQL 15-18, upgrades a 0.1.0 data directory with the 1.0.0 image. It checks that the update is refused while a view depends on `kv.stats()`, that privileges are kept, that no downgrade path exists and that the functional suites pass afterwards. Every updated database's catalog must equal a fresh 1.0.0 install's.
+- With default settings shared memory grows from 71 MB to 99 MB (hash and set pools, on by default).
 
 ### Added
 
