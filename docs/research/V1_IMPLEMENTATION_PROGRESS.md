@@ -25,7 +25,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | V verify-global | — | no | | | | | | |
 | 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
 | 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes | yes (2b1c93a, GitHub Actions run 50136024021) | yes | yes | yes (`main`, 2026-12-17) |
-| 6C Cuckoo filter | — | draft core (`docs/research/drafts/cuckoo.rs`, not compiled) | | | | | | |
+| 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 37/37) | pending (GitHub Actions) | yes | yes | no |
 | 6D–6F Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |

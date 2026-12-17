@@ -200,7 +200,9 @@ DECLARE
   -- probabilistic structures: one block per structure plus a 4-byte free-list entry
   hll bigint := current_setting('pg_kv.max_hyperloglogs')::bigint * (12288 + 4)
              + current_setting('pg_kv.max_bloom_filters')::bigint
-               * (ceil(current_setting('pg_kv.bloom_filter_bytes')::int / 8.0) * 8 + 4);
+               * (ceil(current_setting('pg_kv.bloom_filter_bytes')::int / 8.0) * 8 + 4)
+             + current_setting('pg_kv.max_cuckoo_filters')::bigint
+               * (ceil(current_setting('pg_kv.cuckoo_filter_bytes')::int / 8.0) * 8 + 4);
   exact bigint;
   readme numeric;
   actual bigint := (SELECT shmem_bytes FROM kv.stats());

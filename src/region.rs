@@ -17,19 +17,20 @@
 use std::mem::size_of;
 use std::ptr;
 
-use crate::store::{align_up, KIND_BLOOM, KIND_HLL};
+use crate::store::{align_up, KIND_BLOOM, KIND_CUCKOO, KIND_HLL};
 
 /// The structure types that live in regions, in tranche-lock order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegionKind {
     Hll = 0,
     Bloom = 1,
+    Cuckoo = 2,
 }
 
-pub const N_REGIONS: usize = 2;
+pub const N_REGIONS: usize = 3;
 
 impl RegionKind {
-    pub const ALL: [RegionKind; N_REGIONS] = [RegionKind::Hll, RegionKind::Bloom];
+    pub const ALL: [RegionKind; N_REGIONS] = [RegionKind::Hll, RegionKind::Bloom, RegionKind::Cuckoo];
 
     pub fn index(self) -> usize {
         self as usize
@@ -40,6 +41,7 @@ impl RegionKind {
         match self {
             RegionKind::Hll => KIND_HLL,
             RegionKind::Bloom => KIND_BLOOM,
+            RegionKind::Cuckoo => KIND_CUCKOO,
         }
     }
 
@@ -53,6 +55,7 @@ impl RegionKind {
         match self {
             RegionKind::Hll => "HyperLogLog",
             RegionKind::Bloom => "Bloom filter",
+            RegionKind::Cuckoo => "Cuckoo filter",
         }
     }
 
@@ -61,6 +64,7 @@ impl RegionKind {
         match self {
             RegionKind::Hll => "pg_kv.max_hyperloglogs",
             RegionKind::Bloom => "pg_kv.max_bloom_filters",
+            RegionKind::Cuckoo => "pg_kv.max_cuckoo_filters",
         }
     }
 }

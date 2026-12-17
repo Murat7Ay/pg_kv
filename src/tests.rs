@@ -700,3 +700,107 @@ fn bloom_region_exhaustion_and_reclamation() {
     yes("SELECT kv.del('tc:new')");
     assert_eq!(bloom_used(), base);
 }
+
+fn cuckoo_used() -> i64 {
+    one::<i64>("SELECT cuckoo_filters FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn cuckoo_basics_and_errors() {
+    let base = cuckoo_used();
+    // 4096-byte blocks here: 256 buckets of 4 slots, 972 items at most.
+    Spi::run("SELECT kv.cf_reserve('tk:a', 500)").unwrap();
+    raises("kv.cf_reserve('tk:a', 10)", "duplicate_object");
+    raises("kv.cf_reserve('tk:big', 973)", "program_limit_exceeded");
+    raises("kv.cf_reserve('tk:bad', 0)", "invalid_parameter_value");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tk:big')"), Some(-2));
+    Spi::run("SELECT kv.cf_reserve('tk:max', 972)").unwrap();
+    yes("SELECT kv.cf_add('tk:a', 'x')");
+    yes("SELECT kv.cf_exists('tk:a', 'x')");
+    no("SELECT kv.cf_exists('tk:missing', 'x')");
+    no("SELECT kv.cf_addnx('tk:a', 'x')");
+    yes("SELECT kv.cf_addnx('tk:a', 'y')");
+    yes("SELECT kv.cf_add('tk:a', 'x')");
+    assert_eq!(one::<i64>("SELECT kv.cf_count('tk:a', 'x')"), Some(2));
+    assert_eq!(one::<i64>("SELECT kv.cf_count('tk:missing', 'x')"), Some(0));
+    yes("SELECT capacity = 500 AND items = 3 AND deletes = 0 AND buckets = 256 AND bucket_size = 4 \
+         AND fingerprint_bits = 16 AND size_bytes = 4096 FROM kv.cf_info('tk:a')");
+    assert_eq!(one::<i64>("SELECT count(*) FROM kv.cf_info('tk:missing')"), Some(0));
+    yes("SELECT kv.cf_del('tk:a', 'x')");
+    yes("SELECT kv.cf_exists('tk:a', 'x')");
+    yes("SELECT kv.cf_del('tk:a', 'x')");
+    no("SELECT kv.cf_exists('tk:a', 'x')");
+    no("SELECT kv.cf_del('tk:a', 'x')");
+    no("SELECT kv.cf_del('tk:missing', 'x')");
+    yes("SELECT items = 1 AND deletes = 2 FROM kv.cf_info('tk:a')");
+    // Default filter on first add: as many items as a block holds.
+    yes("SELECT kv.cf_add('tk:auto', 'x')");
+    yes("SELECT capacity = 972 AND items = 1 FROM kv.cf_info('tk:auto')");
+    Spi::run("SELECT kv.set('tk:str', 'v')").unwrap();
+    raises("kv.cf_add('tk:str', 'x')", "wrong_object_type");
+    raises("kv.cf_exists('tk:str', 'x')", "wrong_object_type");
+    raises("kv.cf_del('tk:str', 'x')", "wrong_object_type");
+    raises("kv.cf_reserve('tk:str', 10)", "duplicate_object");
+    raises("kv.bf_exists('tk:a', 'x')", "wrong_object_type");
+    raises("kv.get('tk:a')", "wrong_object_type");
+    assert_eq!(cuckoo_used(), base + 3);
+    verify();
+
+    // At capacity: an add is refused and changes nothing.
+    Spi::run("SELECT kv.cf_reserve('tk:small', 20)").unwrap();
+    Spi::run("SELECT kv.cf_add('tk:small', 'i' || i) FROM generate_series(1, 20) i").unwrap();
+    raises("kv.cf_add('tk:small', 'one-more')", "program_limit_exceeded");
+    raises("kv.cf_add('tk:small', 'i1')", "program_limit_exceeded");
+    no("SELECT kv.cf_addnx('tk:small', 'i1')");
+    yes("SELECT items = 20 FROM kv.cf_info('tk:small')");
+    yes("SELECT bool_and(kv.cf_exists('tk:small', 'i' || i)) FROM generate_series(1, 20) i");
+    // A delete makes room again.
+    yes("SELECT kv.cf_del('tk:small', 'i1')");
+    yes("SELECT kv.cf_add('tk:small', 'one-more')");
+    verify();
+
+    for k in ["tk:a", "tk:max", "tk:auto", "tk:str", "tk:small"] {
+        yes(&format!("SELECT kv.del('{k}')"));
+    }
+    assert_eq!(cuckoo_used(), base);
+    verify();
+}
+
+#[pg_test]
+fn cuckoo_fill_delete_and_region_exhaustion() {
+    let base = cuckoo_used();
+    // Fill a filter to its capacity (95 % load): no item is lost, then delete all.
+    Spi::run("SELECT kv.cf_reserve('tl:f', 972)").unwrap();
+    Spi::run("SELECT kv.cf_add('tl:f', 'e' || i) FROM generate_series(1, 972) i").unwrap();
+    yes("SELECT bool_and(kv.cf_exists('tl:f', 'e' || i)) FROM generate_series(1, 972) i");
+    yes("SELECT items = 972 FROM kv.cf_info('tl:f')");
+    verify();
+    yes("SELECT bool_and(kv.cf_del('tl:f', 'e' || i)) FROM generate_series(1, 972) i");
+    yes("SELECT items = 0 FROM kv.cf_info('tl:f')");
+    verify();
+
+    let free = 4 - cuckoo_used();
+    Spi::run(&format!("SELECT kv.cf_add('tl:' || i, 'x') FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.cf_add('tl:new', 'x')", "program_limit_exceeded");
+    raises("kv.cf_reserve('tl:new', 10)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tl:new')"), Some(-2));
+    assert_eq!(
+        one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.cf_exists('tl:' || i, 'x')")),
+        Some(free),
+        "no live filter was evicted or overwritten"
+    );
+    // set over, expiry and del all return the block.
+    Spi::run("SELECT kv.set('tl:1', 'plain')").unwrap();
+    yes("SELECT kv.cf_add('tl:new', 'x')");
+    yes("SELECT kv.expire('tl:new', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    no("SELECT kv.cf_exists('tl:new', 'x')");
+    Spi::run("SELECT kv.cf_reserve('tl:new', 100)").unwrap();
+    yes("SELECT capacity = 100 AND items = 0 FROM kv.cf_info('tl:new')");
+    assert_eq!(cuckoo_used(), 4);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tl:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    yes("SELECT kv.del('tl:new')");
+    yes("SELECT kv.del('tl:f')");
+    assert_eq!(cuckoo_used(), base);
+}

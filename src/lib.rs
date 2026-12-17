@@ -10,6 +10,7 @@
 
 mod bloom;
 mod bucket;
+mod cuckoo;
 mod hash;
 mod hll;
 mod list;
@@ -34,7 +35,7 @@ use pool::Pool;
 use region::{BlockRef, RegionKind, N_REGIONS};
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_BLOOM, KIND_BYTES, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
+    KIND_BLOOM, KIND_BYTES, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -59,6 +60,8 @@ static MAX_SET_MEMBER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
 static MAX_HYPERLOGLOGS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static MAX_BLOOM_FILTERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static BLOOM_FILTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(16384);
+static MAX_CUCKOO_FILTERS: GucSetting<i32> = GucSetting::<i32>::new(0);
+static CUCKOO_FILTER_BYTES: GucSetting<i32> = GucSetting::<i32>::new(16384);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -78,7 +81,11 @@ fn geometry() -> Geometry {
         hash_value_max: MAX_HASH_VALUE_BYTES.get(),
         set_members: MAX_SET_MEMBERS.get(),
         set_member_max: MAX_SET_MEMBER_BYTES.get(),
-        regions: [(MAX_HYPERLOGLOGS.get(), hll::BYTES), (MAX_BLOOM_FILTERS.get(), BLOOM_FILTER_BYTES.get() as usize)],
+        regions: [
+            (MAX_HYPERLOGLOGS.get(), hll::BYTES),
+            (MAX_BLOOM_FILTERS.get(), BLOOM_FILTER_BYTES.get() as usize),
+            (MAX_CUCKOO_FILTERS.get(), CUCKOO_FILTER_BYTES.get() as usize),
+        ],
     })
 }
 
@@ -609,6 +616,24 @@ fn bf_add_all(key: &str, items: &[&str]) -> Vec<bool> {
     .unwrap_or_default()
 }
 
+/// Adds `item` to the Cuckoo filter under `key` (`nx`: only if it is not
+/// there yet), creating a default one (as many items as a block holds) when
+/// it is missing. False only for `nx` and an item already present.
+fn cf_add_one(key: &str, item: &str, nx: bool) -> bool {
+    let kv = kv();
+    check_region_enabled(&kv, RegionKind::Cuckoo);
+    let capacity = cuckoo::max_capacity(kv.region(RegionKind::Cuckoo).g.block_size).max(1);
+    let init = move |b: &mut [u8]| cuckoo::init(b, capacity);
+    block_write(key, RegionKind::Cuckoo, Some(&init), false, |b, _| match cuckoo::add(b, item.as_bytes(), nx) {
+        cuckoo::Added::Added => Ok(true),
+        cuckoo::Added::Present => Ok(false),
+        // block_write removes a filter this call created.
+        cuckoo::Added::Full => Err(KvError::AtCapacity(RegionKind::Cuckoo, cuckoo::header(b).capacity)),
+        cuckoo::Added::NoSlot => Err(KvError::NoFreeSlot(RegionKind::Cuckoo, cuckoo::header(b).items)),
+    })
+    .unwrap_or(false)
+}
+
 /// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -622,6 +647,7 @@ fn kind_name(kind: u32) -> &'static str {
         KIND_JSON => "jsonb",
         KIND_HLL => "hyperloglog",
         KIND_BLOOM => "bloom",
+        KIND_CUCKOO => "cuckoo",
         _ => "unknown",
     }
 }
@@ -847,6 +873,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
             let check = match r {
                 RegionKind::Hll => hll::check(block),
                 RegionKind::Bloom => bloom::check(block),
+                RegionKind::Cuckoo => cuckoo::check(block),
             };
             if let Err(e) = check {
                 return Some(format!("{} in slot {i}: {e}", r.name()));
@@ -1595,6 +1622,111 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
         TableIterator::new(row)
     }
 
+    // --------------------------------------------------------- Cuckoo filters
+
+    /// Creates an empty Cuckoo filter for `capacity` items (Redis' CF.RESERVE,
+    /// non-scaling): 4-slot buckets of 16-bit fingerprints, about 0.012 %
+    /// false positives when full. 42710 when the key exists; 54000 when the
+    /// filter needs more than `pg_kv.cuckoo_filter_bytes` or every Cuckoo
+    /// block is in use.
+    #[pg_extern]
+    fn cf_reserve(key: &str, capacity: i64) {
+        let kv = super::kv();
+        check_region_enabled(&kv, RegionKind::Cuckoo);
+        let block = kv.region(RegionKind::Cuckoo).g.block_size;
+        if capacity < 1 {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: capacity must be at least 1", None);
+        }
+        let capacity = capacity as u64;
+        let needed = cuckoo::needed_bytes(capacity);
+        if needed > block as u64 {
+            raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "pg_kv: a Cuckoo filter for {capacity} items needs {needed} bytes; pg_kv.cuckoo_filter_bytes is {block}"
+                ),
+                Some(&format!(
+                    "A filter holds at most {} items; raise pg_kv.cuckoo_filter_bytes (requires a restart).",
+                    cuckoo::max_capacity(block)
+                )),
+            );
+        }
+        let init = move |b: &mut [u8]| cuckoo::init(b, capacity);
+        block_write(key, RegionKind::Cuckoo, Some(&init), true, |_, _| Ok(()));
+    }
+
+    /// Adds `item`, also when it is there already (it is then stored twice;
+    /// Redis' CF.ADD); true. A missing key gets a filter with the largest
+    /// capacity a block holds. 54000, with no change, when the filter is at
+    /// capacity or the item's buckets have no free slot.
+    #[pg_extern]
+    fn cf_add(key: &str, item: &str) -> bool {
+        cf_add_one(key, item, false)
+    }
+
+    /// Adds `item` unless it (probably) is there already; true if added
+    /// (Redis' CF.ADDNX).
+    #[pg_extern]
+    fn cf_addnx(key: &str, item: &str) -> bool {
+        cf_add_one(key, item, true)
+    }
+
+    /// True if `item` may have been added (false positives possible, never
+    /// false negatives for items added and not deleted); false for a missing key.
+    #[pg_extern]
+    fn cf_exists(key: &str, item: &str) -> bool {
+        block_read(key, RegionKind::Cuckoo, |b| Ok(cuckoo::contains(b, item.as_bytes()))).unwrap_or(false)
+    }
+
+    /// Removes one copy of `item`; true if one was found. Only delete items
+    /// that were added: deleting another item can remove a colliding
+    /// fingerprint. False for a missing key; the filter stays when it empties.
+    #[pg_extern]
+    fn cf_del(key: &str, item: &str) -> bool {
+        block_write(key, RegionKind::Cuckoo, None, false, |b, _| Ok(cuckoo::delete(b, item.as_bytes()))).unwrap_or(false)
+    }
+
+    /// Copies of `item`'s fingerprint in the filter (an upper bound on the
+    /// times it was added and not deleted; Redis' CF.COUNT); 0 for a missing key.
+    #[pg_extern]
+    fn cf_count(key: &str, item: &str) -> i64 {
+        block_read(key, RegionKind::Cuckoo, |b| Ok(cuckoo::count(b, item.as_bytes()) as i64)).unwrap_or(0)
+    }
+
+    /// The filter's parameters; no row for a missing key.
+    #[pg_extern]
+    fn cf_info(
+        key: &str,
+    ) -> TableIterator<
+        'static,
+        (
+            name!(capacity, i64),
+            name!(items, i64),
+            name!(deletes, i64),
+            name!(buckets, i64),
+            name!(bucket_size, i32),
+            name!(fingerprint_bits, i32),
+            name!(max_iterations, i32),
+            name!(size_bytes, i64),
+        ),
+    > {
+        let block = super::kv().region(RegionKind::Cuckoo).g.block_size as i64;
+        let row = block_read(key, RegionKind::Cuckoo, |b| {
+            let h = cuckoo::header(b);
+            Ok((
+                h.capacity as i64,
+                h.items as i64,
+                h.deletes as i64,
+                h.buckets as i64,
+                h.bucket_size as i32,
+                16,
+                cuckoo::MAX_KICKS as i32,
+                block,
+            ))
+        });
+        TableIterator::new(row)
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -1757,6 +1889,8 @@ $$;
             name!(hyperloglog_capacity, i64),
             name!(bloom_filters, i64),
             name!(bloom_filter_capacity, i64),
+            name!(cuckoo_filters, i64),
+            name!(cuckoo_filter_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -1810,6 +1944,8 @@ $$;
             kv.region(RegionKind::Hll).g.blocks as i64,
             blocks[RegionKind::Bloom.index()],
             kv.region(RegionKind::Bloom).g.blocks as i64,
+            blocks[RegionKind::Cuckoo.index()],
+            kv.region(RegionKind::Cuckoo).g.blocks as i64,
         ))
     }
 
@@ -2084,6 +2220,22 @@ pub extern "C-unwind" fn _PG_init() {
         1 << 26,
     );
     define_int(
+        c"pg_kv.max_cuckoo_filters",
+        c"Number of Cuckoo filters (kv.cf_reserve, kv.cf_add) the server can hold (0 disables them).",
+        c"Each takes a preallocated block of pg_kv.cuckoo_filter_bytes; creating one fails with 54000 when all are in use.",
+        &MAX_CUCKOO_FILTERS,
+        0,
+        1 << 20,
+    );
+    define_int(
+        c"pg_kv.cuckoo_filter_bytes",
+        c"Size of every Cuckoo filter block in bytes, its header included.",
+        c"The largest filter kv.cf_reserve can create; 16384 holds 3 891 items (buckets are a power of two).",
+        &CUCKOO_FILTER_BYTES,
+        64,
+        1 << 26,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -2130,6 +2282,8 @@ pub mod pg_test {
             "pg_kv.max_hyperloglogs=8",
             "pg_kv.max_bloom_filters=4",
             "pg_kv.bloom_filter_bytes=4096",
+            "pg_kv.max_cuckoo_filters=4",
+            "pg_kv.cuckoo_filter_bytes=4096",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }

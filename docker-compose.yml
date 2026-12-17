@@ -23,6 +23,8 @@ services:
       - -c
       - pg_kv.max_bloom_filters=64
       - -c
+      - pg_kv.max_cuckoo_filters=64
+      - -c
       - shared_buffers=1GB
       - -c
       - max_connections=200

@@ -38,10 +38,11 @@ step "functional: sets";          psql_in "$PG" -q -f /test/set.sql 2>&1 | grep 
 step "functional: bytea and jsonb";  psql_in "$PG" -q -f /test/typed.sql | grep "typed OK"
 step "functional: HyperLogLog";    psql_in "$PG" -q -f /test/hll.sql | grep "hll OK"
 step "functional: Bloom filters";  psql_in "$PG" -q -f /test/bloom.sql | grep "bloom OK"
+step "functional: Cuckoo filters"; psql_in "$PG" -q -f /test/cuckoo.sql | grep "cuckoo OK"
 step "functional: statistics";     psql_in "$PG" -q -f /test/stats.sql | grep "stats OK"
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
-step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom mixed (32 clients, 20 s), kv.verify() running concurrently"
+step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom + Cuckoo mixed (32 clients, 20 s), kv.verify() running concurrently"
 # kv.verify() runs throughout: it holds every shard lock at once and cross-checks
 # the element pools against the containers while the writers wait for it.
 ( set +e; v=0; f=0; end=$((SECONDS + 18))
@@ -52,9 +53,9 @@ step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + Hype
   echo "concurrent verify runs: $v ok, $f failed"
   [ "$f" = 0 ] && [ "$v" -gt 0 ] ) &
 VERIFIER=$!
-pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 -D blooms=4 \
+pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 -D blooms=4 -D cuckoos=4 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 | bench_summary
 wait "$VERIFIER"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 
@@ -77,6 +78,17 @@ echo "items present: $present of 5000, items counted: $card"
 [ "$present" = 5000 ] || { echo "FAIL: a concurrently added item tests absent (false negative)"; exit 1; }
 [ "$card" -le 5000 ] && [ "$card" -ge 4900 ] || { echo "FAIL: item count $card is not 4900-5000"; exit 1; }
 psql_in "$PG" -q -c "SELECT kv.del('bc-f')" >/dev/null
+
+step "Cuckoo filter loses no update under concurrency (32 clients, 10 s, one filter)"
+psql_in "$PG" -q -c "SELECT kv.del('cc-f')" -c "SELECT kv.cf_reserve('cc-f', 3500)" >/dev/null
+pgbench_in "$PG" -c 32 -j 8 -T 10 -f /test/cuckoo_concurrency.sql | bench_summary
+read -r present items < <(psql_in "$PG" -At -F ' ' \
+  -c "SELECT (SELECT count(*) FROM generate_series(1, 3000) i WHERE kv.cf_exists('cc-f', 'c' || i)), items FROM kv.cf_info('cc-f')")
+echo "cuckoo concurrency: $present of 3000 present, $items items"
+[ "$present" = 3000 ] || { echo "FAIL: a concurrently added item tests absent (false negative)"; exit 1; }
+[ "$items" -le 3000 ] && [ "$items" -ge 2990 ] || { echo "FAIL: item count $items is not 2990-3000 (lost add or delete)"; exit 1; }
+psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
+psql_in "$PG" -q -c "SELECT kv.del('cc-f')" >/dev/null
 
 step "rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)"
 psql_in "$PG" -q -c "SELECT kv.del('rl-conc'), kv.del('rl-conc-allowed')" >/dev/null
@@ -128,11 +140,12 @@ SMALL=pgkv-test-small
 run_server "$SMALL" postgres -c shared_preload_libraries=pg_kv -c pg_kv.max_entries=1024 -c pg_kv.shards=4 \
   -c pg_kv.max_zset_members=200 -c pg_kv.max_member_bytes=16 -c pg_kv.max_hash_fields=100 -c pg_kv.max_set_members=100 \
   -c pg_kv.max_hyperloglogs=4 \
-  -c pg_kv.max_bloom_filters=3 -c pg_kv.bloom_filter_bytes=1024 -c pg_kv.sweep_interval_ms=50
+  -c pg_kv.max_bloom_filters=3 -c pg_kv.bloom_filter_bytes=1024 \
+  -c pg_kv.max_cuckoo_filters=3 -c pg_kv.cuckoo_filter_bytes=2048 -c pg_kv.sweep_interval_ms=50
 psql_in "$SMALL" -q -f /test/limits.sql | tail -2 | head -1
-pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 -D blooms=2 \
+pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 -D blooms=2 -D cuckoos=2 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 | bench_summary
 psql_in "$SMALL" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'" \
                      -c "SELECT 'stats: ' || row(s.*)::text FROM kv.stats() s"
 

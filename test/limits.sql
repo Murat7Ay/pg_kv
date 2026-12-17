@@ -230,4 +230,33 @@ BEGIN
   ASSERT (SELECT bloom_filters FROM kv.stats()) = 0, 'flush frees every block';
 END $$;
 
+-- Cuckoo region (pg_kv.max_cuckoo_filters = 3, 2048-byte blocks: 128 buckets,
+-- 486 items at most): a full region refuses new filters, an oversized
+-- reservation is refused, a full filter refuses adds, nothing is evicted.
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  BEGIN PERFORM kv.cf_reserve('K0', 487); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  PERFORM kv.cf_reserve('K1', 486);
+  PERFORM kv.cf_add('K1', 'i' || i) FROM generate_series(1, 486) i;
+  BEGIN PERFORM kv.cf_add('K1', 'one-more'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT (SELECT items FROM kv.cf_info('K1')) = 486;
+  FOR i IN 2..3 LOOP PERFORM kv.cf_reserve('K' || i, 100); PERFORM kv.cf_add('K' || i, 'x'); END LOOP;
+  ASSERT (SELECT cuckoo_filters = 3 AND cuckoo_filter_capacity = 3 FROM kv.stats());
+  BEGIN PERFORM kv.cf_add('K4', 'x'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  BEGIN PERFORM kv.cf_reserve('K4', 10); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT kv.ttl('K4') = -2 AND kv.ttl('K0') = -2, 'nothing was created';
+  ASSERT (SELECT bool_and(kv.cf_exists('K1', 'i' || i)) FROM generate_series(1, 486) i);
+  FOR i IN 2..3 LOOP ASSERT kv.cf_exists('K' || i, 'x'), 'no live filter was evicted'; END LOOP;
+  PERFORM kv.del('K3');
+  ASSERT kv.cf_add('K4', 'x'), 'a freed block is reused';
+  PERFORM kv.verify();
+  PERFORM kv.flush();
+  ASSERT (SELECT cuckoo_filters FROM kv.stats()) = 0, 'flush frees every block';
+END $$;
+
 SELECT 'limits OK' AS result;

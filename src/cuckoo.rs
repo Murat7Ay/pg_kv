@@ -10,6 +10,9 @@
 //! up to `MAX_KICKS` times. Every relocation is logged, and when no free slot
 //! is found the log is replayed backwards, so a failed insert leaves the
 //! filter exactly as it was (54000, never a silently dropped fingerprint).
+//!
+//! Filters do not scale, like the Bloom filters: an add to a filter holding
+//! `capacity` fingerprints fails with 54000 and changes nothing.
 
 use std::hash::Hasher;
 
@@ -131,9 +134,10 @@ pub enum Added {
     Added,
     /// `addnx` only: the item (probably) is there already.
     Present,
-    /// No free slot within `MAX_KICKS` relocations, or `capacity` reached;
-    /// nothing changed.
+    /// The filter holds `capacity` fingerprints; nothing changed.
     Full,
+    /// No free slot within `MAX_KICKS` relocations; nothing changed.
+    NoSlot,
 }
 
 /// Adds `item` (again, if `nx` is false and it is there already).
@@ -157,16 +161,16 @@ pub fn add(block: &mut [u8], item: &[u8], nx: bool) -> Added {
     }
     // Both buckets full: kick a random resident and move it to its other
     // bucket, logging each swap so a failure can be undone.
-    let mut log: Vec<(u64, u16)> = Vec::with_capacity(MAX_KICKS);
+    let mut log = [(0u64, 0u16); MAX_KICKS];
     let mut b = if h.rng & 1 == 0 { i1 } else { i2 };
     let mut fp = fp;
-    for _ in 0..MAX_KICKS {
+    for entry in log.iter_mut() {
         h.rng ^= h.rng << 13;
         h.rng ^= h.rng >> 7;
         h.rng ^= h.rng << 17;
         let s = b * BUCKET as u64 + h.rng % BUCKET as u64;
         let victim = slot(block, s);
-        log.push((s, victim));
+        *entry = (s, victim);
         set_slot(block, s, fp);
         fp = victim;
         b = alt(&h, b, fp);
@@ -177,10 +181,10 @@ pub fn add(block: &mut [u8], item: &[u8], nx: bool) -> Added {
             return Added::Added;
         }
     }
-    for (s, prev) in log.into_iter().rev() {
+    for &(s, prev) in log.iter().rev() {
         set_slot(block, s, prev);
     }
-    Added::Full
+    Added::NoSlot
 }
 
 /// Removes one copy of `item`'s fingerprint; false if there is none. Deleting
@@ -246,7 +250,8 @@ mod unit {
         assert!(delete(&mut b, b"i1") && delete(&mut b, b"i1"));
         assert!(!contains(&b, b"i1") || count(&b, b"i1") == 0);
         assert!(check(&b).is_ok());
-        for i in 2..900 {
+        // i1's two copies are gone; delete every other item added.
+        for i in (0..900).filter(|&i| i != 1) {
             assert!(delete(&mut b, format!("i{i}").as_bytes()), "delete {i}");
         }
         assert_eq!(header(&b).items, 0);
@@ -266,7 +271,7 @@ mod unit {
         loop {
             let before = b.clone();
             let r = add(&mut b, format!("f{i}").as_bytes(), false);
-            if r == Added::Full {
+            if r == Added::NoSlot {
                 // The rng state is the only header field a failure may advance.
                 assert_eq!(b[HEADER..], before[HEADER..], "slots restored after a failed insert");
                 assert_eq!(header(&b).items, header(&before).items);
@@ -279,6 +284,21 @@ mod unit {
         for j in 0..i {
             assert!(contains(&b, format!("f{j}").as_bytes()), "item {j} lost by a failed insert");
         }
+    }
+
+    #[test]
+    fn at_capacity_an_add_changes_nothing() {
+        let mut b = filter(10);
+        for i in 0..10 {
+            assert_eq!(add(&mut b, format!("i{i}").as_bytes(), false), Added::Added);
+        }
+        let before = b.clone();
+        assert_eq!(add(&mut b, b"new", false), Added::Full);
+        assert_eq!(add(&mut b, b"i1", true), Added::Present);
+        assert_eq!(b, before);
+        assert!(delete(&mut b, b"i1"));
+        assert_eq!(add(&mut b, b"new", false), Added::Added);
+        assert!(check(&b).is_ok());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::list::{self, LNode, ListVal};
 use crate::region::{BlockRef, Region, RegionGeom, RegionKind, N_REGIONS};
 use crate::zset::ZNode;
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_0007;
+pub const MAGIC: u64 = 0x7067_6b76_0000_0008;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 /// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
@@ -51,7 +51,9 @@ pub const KIND_JSON: u32 = 7;
 pub const KIND_HLL: u32 = 8;
 /// A Bloom filter (`kv.bf_add`): a `BlockRef` into the Bloom region.
 pub const KIND_BLOOM: u32 = 9;
-pub const KIND_MAX: u32 = KIND_BLOOM;
+/// A Cuckoo filter (`kv.cf_add`): a `BlockRef` into the Cuckoo region.
+pub const KIND_CUCKOO: u32 = 10;
+pub const KIND_MAX: u32 = KIND_CUCKOO;
 
 #[repr(C)]
 pub struct Header {
@@ -314,6 +316,9 @@ pub enum KvError {
     KeyExists,
     /// A non-scaling structure already holds the items it was sized for.
     AtCapacity(RegionKind, u64),
+    /// A Cuckoo filter found no free slot for an item within its relocation
+    /// limit (the filter holds this many items); nothing changed.
+    NoFreeSlot(RegionKind, u64),
     NotInteger,
     Overflow,
     /// The element pool of this container type has no free node.
@@ -354,6 +359,11 @@ impl KvError {
                 ERRCODE_PROGRAM_LIMIT_EXCEEDED,
                 format!("pg_kv: the {} is full: it holds the {cap} items it was reserved for", r.name()),
                 Some("Reserve a larger one under a new key; filters do not grow, so their error rate stays as configured."),
+            ),
+            KvError::NoFreeSlot(r, items) => raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!("pg_kv: the {} has no free slot for this item ({items} items stored); nothing was changed", r.name()),
+                Some("The item's buckets are full; reserve a larger filter under a new key."),
             ),
             KvError::NotInteger => raise(ERRCODE_INVALID_TEXT_REPRESENTATION, "pg_kv: value is not an integer", None),
             KvError::Overflow => raise(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "pg_kv: increment would overflow", None),
