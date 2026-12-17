@@ -29,7 +29,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes | yes (ab374fe, GitHub Actions run 50139595866) | yes | yes | yes (`main`, 2026-12-17) |
 | 6E Top-K | `feat/topk` | yes | yes | yes | yes (1baf225, GitHub Actions run 50141517613) | yes | yes | yes (`main`, 2026-12-17) |
 | 6F Bitmap | `feat/bitmap` | yes | yes | yes | yes (5576fbf, GitHub Actions run 50144444634) | yes | yes | yes (`main`, 2026-12-17) |
-| T1 fuzz | `feat/fuzz` | yes | yes | yes (stable replay; libFuzzer 10 min per target, no crash) | pending (GitHub Actions) | yes | yes | no |
+| T1 fuzz | `feat/fuzz` | yes | yes | yes (stable replay; libFuzzer 10 min per target, no crash) | yes (4c31062, GitHub Actions run 50149615814) | yes | yes | yes (`main`, 2026-12-17) |
 | T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -297,6 +297,20 @@ Every major compiled pg_kv (release and `pg_test` builds, 0 warnings) and ran
 all 49 `#[pg_test]` tests. `bitmap.sql`: Redis' documented examples, 3 000
 random `kv.setbit` calls and 800 random `kv.bitcount` / `kv.bitpos` ranges in
 both units match SQL ground truth. All pgbench runs: 0 failed transactions.
+
+### T1 fuzz harness, commit 4c31062 — GitHub Actions and a local campaign, 2026-12-17
+
+Evidence: [`evidence/20261217-203503-4c31062-gha50149615814/`](evidence/20261217-203503-4c31062-gha50149615814/)
+(run [50149615814](https://github.com/Murat7Ay/pg_kv/actions/runs/50149615814)) and
+[`evidence/20261217-fuzz-campaign-local/`](evidence/20261217-fuzz-campaign-local/).
+
+- Fuzz job: the stable replay passed (corpus plus 3 000 seeded inputs per target, 7 targets, and the cores' 15 unit
+  tests), then libFuzzer ran 60 s per target with no crash: hll 9 539 runs, bloom 337 498, cuckoo 94 117, cms 562 024,
+  topk 32 613, bitmap 5 926 354, check 1 003 737. No compiler warning in the fuzz crate.
+- PostgreSQL 15-18: SQL suite pass and `#[pg_test]` 49/49 on every major. The extension's build layers were cache hits:
+  `src/` is identical to 5576fbf, which compiled with 0 warnings in run 50144444634.
+- Local campaign: 600 s per target, AddressSanitizer on, no crash (see its README for runs and coverage). Five planted
+  mutants in the cores were caught by the stable replay; one that no stated guarantee can observe was not.
 
 ## Parking note (2026-12-17)
 
