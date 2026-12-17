@@ -1,0 +1,33 @@
+#21 47.20 running 31 tests
+#21 47.20 test bloom::unit::max_capacity_is_exact ... ok
+#21 47.20 test bloom::unit::no_false_negatives_and_bounded_false_positives ... ok
+#21 47.23 test hll::unit::estimates_are_within_four_standard_errors ... ok
+#21 47.38 test hll::unit::merge_is_the_union ... ok
+#21 47.38 test hll::unit::registers_pack_and_unpack ... ok
+#21 47.39 test tests::pg_bloom_basics_and_errors ...        Using PgConfig("pg16") and `pg_config` from /usr/lib/postgresql/16/bin/pg_config
+#21 78.40 test tests::pg_bloom_region_exhaustion_and_reclamation ... ok
+#21 78.42 test tests::pg_bytea_is_binary_safe_and_kinds_are_strict ... ok
+#21 78.43 test tests::pg_element_pool_full_is_a_clean_error ... ok
+#21 78.43 test tests::pg_element_pool_nodes_are_freed_when_a_sorted_set_is_evicted ... ok
+#21 78.45 test tests::pg_element_pool_reclaims_nodes_on_every_removal_path ... ok
+#21 78.47 test tests::pg_expired_lock_is_free_and_stale_owner_is_powerless ... ok
+#21 78.52 test tests::pg_force_unlock_breaks_any_lock ... ok
+#21 78.53 test tests::pg_full_shards_reclaim_expired_entries_before_evicting ... ok
+#21 78.59 test tests::pg_hash_basics_and_errors ... ok
+#21 78.60 test tests::pg_hash_pool_reclamation_and_exhaustion ... ok
+#21 78.63 test tests::pg_hll_basics_and_accuracy ... ok
+#21 78.66 test tests::pg_hll_region_exhaustion_and_eviction ... ok
+#21 78.69 test tests::pg_jsonb_keeps_jsonb_semantics ... ok
+#21 78.70 test tests::pg_lock_argument_validation ... ok
+#21 78.70 test tests::pg_lock_functions_reject_other_kinds ... ok
+#21 78.71 test tests::pg_lock_is_not_transactional ... ok
+#21 78.72 test tests::pg_lock_lifecycle ... ok
+#21 78.72 test tests::pg_lock_quota_and_on_demand_reclamation ... ok
+#21 78.75 test tests::pg_ordinary_writes_cannot_touch_a_live_lock ... ok
+#21 78.76 test tests::pg_set_basics_and_errors ... ok
+#21 78.76 test tests::pg_set_nx_and_set_xx ... ok
+#21 78.77 test tests::pg_set_nx_on_expired_key ... ok
+#21 78.83 test tests::pg_set_pool_reclamation_and_exhaustion ... ok
+#21 78.85 test tests::pg_stats_by_type_matches_stats ... ok
+#21 78.86 test tests::pg_stats_report_locks ... ok
+#21 78.87 test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.67s

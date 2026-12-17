@@ -1,0 +1,17 @@
+#16 [build 1/4] WORKDIR /src
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#21 [build 2/4] COPY Cargo.toml Cargo.lock pg_kv.control ./
+#22 [build 3/4] COPY src ./src
+#23 [build 4/4] RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/src/target,id=pg_kv-target-15     cargo pgrx package       --pg-config /usr/lib/postgresql/15/bin/pg_config       --no-default-features --features pg15  && mkdir -p /out  && cp -r target/release/pg_kv-pg15/* /out/
+#23 40.51    Compiling pg_kv v0.1.0 (/src)
+#23 49.41     Finished `release` profile [optimized] target(s) in 48.06s
+#21 44.41    Compiling pg_kv v0.1.0 (/home/tester/src)
+#21 46.81     Finished `test` profile [unoptimized + debuginfo] target(s) in 45.42s
+#21 74.01    Compiling pg_kv v0.1.0 (/home/tester/src)
+#21 76.10     Finished `dev` profile [unoptimized + debuginfo] target(s) in 28.97s

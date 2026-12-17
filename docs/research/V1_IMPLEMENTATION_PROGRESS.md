@@ -24,7 +24,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 5 observability | `feat/observability` | yes | yes | yes | yes (fe889ce) | yes | yes | yes (`main` 4bf938d) |
 | V verify-global | — | no | | | | | | |
 | 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
-| 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes (SQL suite on PG 16, host build; pgrx 31/31 on PG 18) | pending (GitHub Actions) | yes | yes | no |
+| 6B Bloom filter | `feat/bloom-filter` | yes | yes | yes | yes (2b1c93a, GitHub Actions run 50136024021) | yes | yes | yes (`main`, 2026-12-17) |
 | 6C Cuckoo filter | — | draft core (`docs/research/drafts/cuckoo.rs`, not compiled) | | | | | | |
 | 6D–6F Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
@@ -204,6 +204,31 @@ ubuntu-24.04 runners with the same 2/2 CPU quotas.
 Every major compiled pg_kv in this run and ran its `#[pg_test]` tests (no
 layer cache hits for the tests). All pgbench runs: 0 failed transactions.
 
+### 6B Bloom filter, commit 2b1c93a — GitHub Actions, 2026-12-17
+
+Evidence: [`evidence/20261217-192315-2b1c93a-gha50136024021/`](evidence/20261217-192315-2b1c93a-gha50136024021/)
+(run [50136024021](https://github.com/Murat7Ay/pg_kv/actions/runs/50136024021), `workflow_dispatch` on `feat/bloom-filter`).
+
+Before validation the suite was run once on the WIP commit against a host
+build on PostgreSQL 16.16 (Ubuntu): every new Bloom test (`bloom.sql`,
+`bloom_stress.sql`, `bloom_concurrency.sql`, the Bloom parts of `limits.sql`,
+`defaults.sql`, `smoke.sql`, `stats.sql`) passed unchanged, so the squash
+changed only the commit message.
+
+| Major | Server | SQL suite (bloom.sql incl.) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | HLL concurrent = sequential | Bloom concurrent (present of 5000 / counted) | Build warnings |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 31/31 | 19 / 0 | 330 440 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4995 | 0 ¹ |
+| 16 | 16.16 | pass | 31/31 | 21 / 0 | 480 285 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4997 | 0 ¹ |
+| 17 | 17.12 | pass | 31/31 | 19 / 0 | 359 490 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4992 | 0 ¹ |
+| 18 | 18.7 | pass | 31/31 | 19 / 0 | 278 819 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4995 | 0 ¹ |
+
+¹ The image's release build was a layer-cache hit: an earlier run
+(50134981522, cancelled after its builds when the branch was rebased) had
+compiled the identical `src/` of fdff81a with 0 warnings on every major
+(`build-pgN-source-run.log`). This run's `pgrx-test` builds compiled pg_kv on
+every major with 0 warnings and ran all 31 tests. All pgbench runs: 0 failed
+transactions.
+
 ## Parking note (2026-12-17)
 
 Work moved to a cloud session. `main` was fast-forwarded to `feat/observability`
@@ -218,6 +243,8 @@ Work moved to a cloud session. `main` was fast-forwarded to `feat/observability`
    Bloom (RegionKind::Cuckoo, `pg_kv.max_cuckoo_filters` default 0,
    `pg_kv.cuckoo_filter_bytes`), `kv.cf_reserve/cf_add/cf_addnx/cf_exists/cf_del/cf_count/cf_info`.
 4. 6D Count-Min, 6E Top-K, 6F Bitmap, T1, T2, migration docs, release 1.0.0.
+
+Steps 1 and 2 were done in the cloud session (results above).
 
 Decision recorded 2026-12-17: `kv.bf_reserve` on an existing key of any kind raises
 `42710` (duplicate_object), as Redis' "item exists" (user confirmed).
