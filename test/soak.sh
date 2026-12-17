@@ -52,10 +52,11 @@ STATS_COLS="entries, memory_used, zset_members, hash_fields, set_members, hyperl
   echo "$v $f" >"$OUT/verify.txt" ) &
 VERIFIER=$!
 
-# One row per interval: elapsed, RssAnon, kv.stats().
+# One row per interval: elapsed, RssAnon, kv.stats(). Every sample is taken
+# while the load runs (the last one too: the clients' backends exit with it).
 ( set +e; start=$SECONDS; end=$((SECONDS + SOAK_SECONDS - 5))
   echo "elapsed_s rss_anon_kb $(echo "$STATS_COLS" | tr -d ,)" >"$OUT/samples.txt"
-  while [ $SECONDS -lt $end ]; do
+  while [ $((SECONDS + SAMPLE_EVERY)) -lt $end ]; do
     sleep "$SAMPLE_EVERY"
     row=$(psql_in "$PG" -At -F ' ' -c "SELECT $STATS_COLS FROM kv.stats()" 2>/dev/null)
     echo "$((SECONDS - start)) $(rss_anon) $row" >>"$OUT/samples.txt"

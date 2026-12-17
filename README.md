@@ -24,7 +24,7 @@ pg_kv keeps entries in a fixed shared-memory segment instead, so updates overwri
 
 ## Why pg_kv?
 
-"Use Postgres instead of Redis" is the most common claim of the *Postgres for everything* movement: caching is the first use case on both postgresforeverything.com and postgresisenough.dev. Their recipe is an `UNLOGGED` table. That skips WAL but keeps MVCC, so a hot cache key is rewritten, re-indexed and vacuumed on every update. In [our benchmark](#benchmark-results), an UNLOGGED cache table held **18,499 dead tuples** next to its 100k live rows.
+"Use Postgres instead of Redis" is the most common claim of the *Postgres for everything* movement: caching is the first use case on both postgresforeverything.com and postgresisenough.dev. Their recipe is an `UNLOGGED` table. That skips WAL but keeps MVCC, so a hot cache key is rewritten, re-indexed and vacuumed on every update. In [our first benchmark](#benchmark-results-spike-2026-10-19), an UNLOGGED cache table held **18,499 dead tuples** next to its 100k live rows.
 
 No extension filled this gap. We checked GitHub, PGXN and the Pigsty catalogue (600+ packaged extensions) on 2026-10-18:
 
@@ -600,7 +600,30 @@ The report includes p50 to p99.9 latency over a 1 % sample of all transactions, 
 
 The **Benchmark** workflow (`.github/workflows/bench.yml`, started by hand) runs all three on Linux GitHub runners: the benchmark and regression check on one, the soak test on another. That avoids the Docker Desktop networking that made the Redis numbers below inconclusive. The reports go to the job summaries.
 
+## Benchmark results
+
+pg_kv 1.0.0 on a GitHub Actions `ubuntu-24.04` runner (4 vCPUs, Intel Xeon 6975P-C), 2026-12-17: PostgreSQL 18.7, Redis 8.12.2 and Valkey 8.1.13, each server limited to 2 CPUs, the clients in a separate 2-CPU container, 16 clients, median of 3 rounds ([full report](docs/research/evidence/20261217-202621-73c39ef-bench-gha50149819393/)).
+
+| Operation | pg_kv ops/s | UNLOGGED ops/s | Redis ops/s | Valkey ops/s | pg_kv p50 / p99 ms | Redis p50 / p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| SET | 144,552 | 68,800 | 150,038 | 160,000 | 0.080 / 0.217 | 0.095 / 0.151 |
+| GET | 143,965 | 93,722 | 150,038 | 159,957 | 0.080 / 0.214 | 0.095 / 0.167 |
+| INCR | 143,516 | 63,647 | 160,043 | 171,380 | 0.081 / 0.218 | 0.087 / 0.151 |
+| ZADD | 98,979 | 53,324 | 141,210 | 126,289 | 0.066 / 0.836 | 0.103 / 0.175 |
+| PFADD | 139,713 | — | 171,478 | 184,615 | 0.083 / 0.224 | 0.079 / 0.143 |
+
+How to read it:
+- **Against an UNLOGGED table:** pg_kv does 1.5–2.3× the throughput, at about half the latency. Server-side, with no network, an operation costs 2.1 µs in pg_kv and 5.8–9.1 µs in the table. After the runs, the leaderboard table held 683,332 dead tuples next to 46,900 live rows (86 MB). pg_kv used the same fixed shared memory throughout.
+- **Against Redis and Valkey:** pg_kv is 4–24 % behind on strings, counters and HyperLogLog, and 22–30 % behind on ZADD. Its p99 latency is 0.05–0.08 ms higher.
+  - On this 4-vCPU runner the 2-CPU client is likely the bottleneck for every store, so the gap on a larger machine can be wider. Measure your own workload with `bench/run.sh`.
+  - ZADD's p99 (0.84 ms) comes from the single lock all sorted-set writes share; see [Known limitations](#known-limitations--next-steps).
+- **Against 0.1.0** (`bench/regress.sh`, same runner): every operation is within 2 % in throughput and in server-side cost. Nothing regressed.
+- **Soak** (`test/soak.sh`): 30 minutes of the mixed workload, every data type, 32 clients. 96.7 million transactions ran, with 0 failed and 333 concurrent `kv.verify()` runs passing. Throughput held steady at 52,337–55,834 tps per minute. Backend private memory grew by 188 kB under load. `kv.flush()` returned every slot, pool element and region block. The p99.9 of 52 ms comes from `kv.verify()` itself, which holds every shard lock while it runs (here every 5 s).
+
 ## Benchmark results (spike, 2026-10-19)
+
+Superseded by the Linux results above; kept for reference.
+
 
 **Caveat:** this machine runs Docker Desktop on Windows (WSL2), with other containers also running on it. The numbers are noisy and the absolute values do not carry over to anywhere else. These comparisons are reliable:
 - the **server-side cost** below, which involves no network;

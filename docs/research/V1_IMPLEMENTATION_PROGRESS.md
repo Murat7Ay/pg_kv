@@ -30,7 +30,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6E Top-K | `feat/topk` | yes | yes | yes | yes (1baf225, GitHub Actions run 50141517613) | yes | yes | yes (`main`, 2026-12-17) |
 | 6F Bitmap | `feat/bitmap` | yes | yes | yes | yes (5576fbf, GitHub Actions run 50144444634) | yes | yes | yes (`main`, 2026-12-17) |
 | T1 fuzz | `feat/fuzz` | yes | yes | yes (stable replay; libFuzzer 10 min per target, no crash) | yes (4c31062, GitHub Actions run 50149615814) | yes | yes | yes (`main`, 2026-12-17) |
-| T2 soak/bench | `feat/soak-bench` | yes | yes | yes (soak 90 s on PG 16 host build) | pending (GitHub Actions: CI, Benchmark workflow) | yes | yes | no |
+| T2 soak/bench | `feat/soak-bench` | yes | yes | yes (soak 90 s on PG 16 host build) | yes (73c39ef: CI run 50149822856, Benchmark run 50149819393) | yes | yes | yes (`main`, 2026-12-17) |
 | R release 1.0.0 | — | no | | | | | | |
 
 ## Decisions
@@ -311,6 +311,28 @@ Evidence: [`evidence/20261217-203503-4c31062-gha50149615814/`](evidence/20261217
   `src/` is identical to 5576fbf, which compiled with 0 warnings in run 50144444634.
 - Local campaign: 600 s per target, AddressSanitizer on, no crash (see its README for runs and coverage). Five planted
   mutants in the cores were caught by the stable replay; one that no stated guarantee can observe was not.
+
+### T2 soak, latency percentiles, benchmarks, regression check, commit 73c39ef — GitHub Actions, 2026-12-17
+
+Evidence: [`evidence/20261217-202621-73c39ef-bench-gha50149819393/`](evidence/20261217-202621-73c39ef-bench-gha50149819393/)
+(Benchmark run [50149819393](https://github.com/Murat7Ay/pg_kv/actions/runs/50149819393): `bench.md`, `regress.md`,
+`soak.md`). CI run [50149822856](https://github.com/Murat7Ay/pg_kv/actions/runs/50149822856) on the same commit
+passed on PostgreSQL 15-18 (it changes no extension code; the suite is unchanged).
+
+- Benchmark (PG 18.7, Redis 8.12.2, Valkey 8.1.13, 2+2 CPUs): pg_kv 1.5-2.3x an UNLOGGED table, 4-24 % behind Redis /
+  Valkey on SET/GET/INCR/PFADD, 22-30 % on ZADD (single sorted-set lock: p99 0.84 ms). Server-side cost 2.1 us/op
+  against 5.8-9.1 us for the table. The 2-CPU client probably bounds every store on this runner.
+- Regression check against v0.1.0 (same runner, alternating rounds): SET -1.4 %, GET -0.9 %, INCR -1.7 %,
+  ZADD -2.0 % throughput; server-side cost +0.2 / -2.2 / +0.9 %. No operation past the 10 % threshold, so there was no
+  regression to investigate.
+- Soak, 1800 s, 32 clients, every data type: 96 668 039 transactions, 0 failed; kv.verify() 333 ok / 0 failed; lowest
+  minute 52 337 tps against a median of 53 315; latency p50 0.246, p99 1.334, p99.9 52.1 ms (kv.verify() every 5 s
+  holds all shard locks); everything freed by kv.flush(); kv.verify() clean on the empty store.
+- Finding fixed afterwards: the report's memory line compared the 305 s sample with one taken at 1832 s, after
+  pgbench had closed its connections (171 104 -> 24 060 kB, a meaningless pass). Under load the samples go from
+  171 104 kB (305 s) to 171 292 kB (1771 s): +188 kB in 25 minutes, so no backend memory growth. `test/soak.sh` now
+  takes every sample while the load runs (checked with a 75 s local run: last sample at 63 s, +164 kB). The fix
+  touches only the soak script, which CI does not run; the extension and the suite are those of 73c39ef.
 
 ## Parking note (2026-12-17)
 
