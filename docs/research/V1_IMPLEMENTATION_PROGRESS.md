@@ -28,7 +28,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes | yes (f92bae4, GitHub Actions run 50137683555) | yes | yes | yes (`main`, 2026-12-17) |
 | 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes | yes (ab374fe, GitHub Actions run 50139595866) | yes | yes | yes (`main`, 2026-12-17) |
 | 6E Top-K | `feat/topk` | yes | yes | yes | yes (1baf225, GitHub Actions run 50141517613) | yes | yes | yes (`main`, 2026-12-17) |
-| 6F Bitmap | `feat/bitmap` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 49/49) | pending (GitHub Actions) | yes | yes | no |
+| 6F Bitmap | `feat/bitmap` | yes | yes | yes | yes (5576fbf, GitHub Actions run 50144444634) | yes | yes | yes (`main`, 2026-12-17) |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -279,6 +279,23 @@ Evidence: [`evidence/20261217-195759-1baf225-gha50141517613/`](evidence/20261217
 
 Every major compiled pg_kv (release and `pg_test` builds, 0 warnings) and ran
 all 45 `#[pg_test]` tests. All pgbench runs: 0 failed transactions.
+
+### 6F Bitmap, commit 5576fbf — GitHub Actions, 2026-12-17
+
+Evidence: [`evidence/20261217-200938-5576fbf-gha50144444634/`](evidence/20261217-200938-5576fbf-gha50144444634/)
+(run [50144444634](https://github.com/Murat7Ay/pg_kv/actions/runs/50144444634), `workflow_dispatch` on `feat/bitmap`).
+
+| Major | Server | SQL suite (bitmap.sql incl.) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | HLL concurrent = sequential | Bloom concurrent | Cuckoo concurrent | Count-Min concurrent | Top-K concurrent | Bitmap concurrent (bits set = offsets recorded) | Build warnings |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 49/49 | 17 / 0 | 208 509 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4993 | 3000 / 3000 | 369 391 = 369 391, 100/100 | h1–h5 in order | 26 383 = 26 383, 80 000/80 000 agree | 0 |
+| 16 | 16.16 | pass | 49/49 | 21 / 0 | 454 276 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4995 | 3000 / 3000 | 949 017 = 949 017, 100/100 | h1–h5 in order | 26 405 = 26 405, 80 000/80 000 agree | 0 |
+| 17 | 17.12 | pass | 49/49 | 19 / 0 | 370 484 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4996 | 3000 / 3000 | 742 613 = 742 613, 100/100 | h1–h5 in order | 26 258 = 26 258, 80 000/80 000 agree | 0 |
+| 18 | 18.7 | pass | 49/49 | 20 / 0 | 278 499 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4993 | 3000 / 3000 | 543 078 = 543 078, 100/100 | h1–h5 in order | 26 202 = 26 202, 80 000/80 000 agree | 0 |
+
+Every major compiled pg_kv (release and `pg_test` builds, 0 warnings) and ran
+all 49 `#[pg_test]` tests. `bitmap.sql`: Redis' documented examples, 3 000
+random `kv.setbit` calls and 800 random `kv.bitcount` / `kv.bitpos` ranges in
+both units match SQL ground truth. All pgbench runs: 0 failed transactions.
 
 ## Parking note (2026-12-17)
 
