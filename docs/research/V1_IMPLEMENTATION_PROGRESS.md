@@ -6,7 +6,8 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 - **Implemented**: code written.
 - **Built**: compiles with zero warnings on PG 15–18.
 - **Tested**: SQL suite and `#[pg_test]` pass on at least one major.
-- **Validated 15–18**: `./ci/local.sh 15 16 17 18` passed on the exact commit.
+- **Validated 15–18**: `./ci/local.sh 15 16 17 18`, or the GitHub Actions workflow
+  (`.github/workflows/ci.yml`, read back with `ci/gha-results.sh`), passed on the exact commit.
 - **Committed / Pushed / Merged**: git state of the branch.
 
 ## Work items
@@ -14,15 +15,16 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | Item | Branch | Implemented | Built | Tested | Validated 15–18 | Committed | Pushed | Merged |
 |---|---|---|---|---|---|---|---|---|
 | 0 research docs | `docs/v1-research` | yes | n/a | n/a | n/a | yes | yes (PR #2) | no |
-| 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e; results accepted 2026-12-06) | yes | **no** (awaiting authorization) | no |
-| H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | yes | yes | yes (dea4bc3) | yes | **no** (awaiting authorization) | no |
-| P element pool | `refactor/element-pool` | yes | yes | yes | yes (30e29c3) | yes | **no** (awaiting authorization) | no | | | | | | |
-| 2 Hash | `feat/hash-data-type` | yes | yes | yes | yes (4621f8e) | yes | **no** (awaiting authorization) | no |
-| 3 Set | `feat/set-data-type` | yes | yes | yes | yes (f9d17fc) | yes | **no** (awaiting authorization) | no |
-| 4 bytea/jsonb | `feat/binary-json-values` | yes | yes | yes | yes (752e34f) | yes | **no** (awaiting authorization) | no |
-| 5 observability | `feat/observability` | yes | yes | yes | yes (fe889ce) | yes | **no** (awaiting authorization) | no |
+| 1 conditional SET + locks | `feat/lock-primitives` | yes | yes | yes | yes (3ba519e; results accepted 2026-12-06) | yes | yes | yes (`main` 4bf938d) |
+| H1 clock, sweeper, hash seed, UTF-8, memory formula | `fix/ttl-clock-and-sweeper` | yes | yes | yes | yes (dea4bc3) | yes | yes | yes (`main` 4bf938d) |
+| P element pool | `refactor/element-pool` | yes | yes | yes | yes (30e29c3) | yes | yes | yes (`main` 4bf938d) |
+| 2 Hash | `feat/hash-data-type` | yes | yes | yes | yes (4621f8e) | yes | yes | yes (`main` 4bf938d) |
+| 3 Set | `feat/set-data-type` | yes | yes | yes | yes (f9d17fc) | yes | yes | yes (`main` 4bf938d) |
+| 4 bytea/jsonb | `feat/binary-json-values` | yes | yes | yes | yes (752e34f) | yes | yes | yes (`main` 4bf938d) |
+| 5 observability | `feat/observability` | yes | yes | yes | yes (fe889ce) | yes | yes | yes (`main` 4bf938d) |
 | V verify-global | — | no | | | | | | |
-| 6A–6F probabilistic | — | no (D6 approved) | | | | | | |
+| 6A HyperLogLog (+ shared regions) | `feat/hyperloglog` | yes | yes | yes | yes (9e74875, GitHub Actions run 50133455211) | yes | yes | yes (`main`, 2026-12-17) |
+| 6B–6F Bloom, Cuckoo, Count-Min, Top-K, Bitmap | — | no (D8 approved) | | | | | | |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 
@@ -178,6 +180,27 @@ Evidence: [`evidence/20261207-002932-fe889ce/`](evidence/20261207-002932-fe889ce
 All pgbench runs: 0 failed transactions. Not tested end to end: scraping with a
 running `postgres_exporter` (the queries in its YAML are executed verbatim by
 `test/stats.sql`, but the exporter image was not run).
+
+### 6A HyperLogLog, commit 9e74875 — GitHub Actions, 2026-12-17
+
+Evidence: [`evidence/20261217-191442-9e74875-gha50133455211/`](evidence/20261217-191442-9e74875-gha50133455211/)
+(run [50133455211](https://github.com/Murat7Ay/pg_kv/actions/runs/50133455211), `workflow_dispatch` on
+`feat/hyperloglog`; read back with `ci/gha-results.sh`, saved with `ci/save-evidence.sh`).
+
+The cloud session's Docker cannot reach the Debian, PGDG and rustup hosts the
+image build needs, so this item was validated on GitHub Actions: the same
+Dockerfile, `test/run.sh` and `pgrx-test` target as `./ci/local.sh`, on
+ubuntu-24.04 runners with the same 2/2 CPU quotas.
+
+| Major | Server | SQL suite (hll.sql incl.) | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | HLL concurrent = sequential | Build warnings |
+|---|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 27/27 | 21 / 0 | 466 654 / 0 | 1000 | 0 | 4991 = 4991 | 0 |
+| 16 | 16.16 | pass | 27/27 | 18 / 0 | 272 230 / 0 | 1000 | 0 | 4991 = 4991 | 0 |
+| 17 | 17.12 | pass | 27/27 | 22 / 0 | 477 666 / 0 | 1000 | 0 | 4991 = 4991 | 0 |
+| 18 | 18.7 | pass | 27/27 | 21 / 0 | 468 611 / 0 | 1000 | 0 | 4991 = 4991 | 0 |
+
+Every major compiled pg_kv in this run and ran its `#[pg_test]` tests (no
+layer cache hits for the tests). All pgbench runs: 0 failed transactions.
 
 ## Technical debt
 
