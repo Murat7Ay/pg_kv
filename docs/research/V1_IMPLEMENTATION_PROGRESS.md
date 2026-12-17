@@ -30,7 +30,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6E Top-K | `feat/topk` | yes | yes | yes | yes (1baf225, GitHub Actions run 50141517613) | yes | yes | yes (`main`, 2026-12-17) |
 | 6F Bitmap | `feat/bitmap` | yes | yes | yes | yes (5576fbf, GitHub Actions run 50144444634) | yes | yes | yes (`main`, 2026-12-17) |
 | T1 fuzz | `feat/fuzz` | yes | yes | yes (stable replay; libFuzzer 10 min per target, no crash) | yes (4c31062, GitHub Actions run 50149615814) | yes | yes | yes (`main`, 2026-12-17) |
-| T2 soak/bench | — | no | | | | | | |
+| T2 soak/bench | `feat/soak-bench` | yes | yes | yes (soak 90 s on PG 16 host build) | pending (GitHub Actions: CI, Benchmark workflow) | yes | yes | no |
 | R release 1.0.0 | — | no | | | | | | |
 
 ## Decisions

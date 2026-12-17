@@ -40,17 +40,48 @@ services:
     cpus: ${SERVER_CPUS:-4}
     shm_size: 1g
 
+  # bench/regress.sh: the same server built from an earlier release
+  # (BASELINE, default v0.1.0), with only the settings every version knows.
+  pg-base:
+    image: pg_kv-baseline:${PG_MAJOR:-18}
+    profiles: ["regress"]
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_kv
+      - -c
+      - pg_kv.max_entries=200000
+      - -c
+      - pg_kv.max_value_bytes=256
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - max_connections=200
+    volumes:
+      - ./bench:/bench:ro
+    cpus: ${SERVER_CPUS:-4}
+    shm_size: 1g
+
   redis:
     image: redis:8
     # Pure cache: no RDB snapshots, no AOF, same as pg_kv's non-durable model.
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     cpus: ${SERVER_CPUS:-4}
 
+  valkey:
+    image: valkey/valkey:8
+    # Pure cache, like redis above.
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    profiles: ["bench"]
+    cpus: ${SERVER_CPUS:-4}
+
   # Benchmark clients run in their own containers so client CPU does not
   # compete with the server under test.
   pgbench:
     image: pg_kv:${PG_MAJOR:-18}
-    profiles: ["bench"]
+    profiles: ["bench", "regress"]
     entrypoint: ["sleep", "infinity"]
     environment:
       PGPASSWORD: postgres
@@ -60,6 +91,12 @@ services:
 
   redis-bench:
     image: redis:8
+    profiles: ["bench"]
+    entrypoint: ["sleep", "infinity"]
+    cpus: ${CLIENT_CPUS:-3}
+
+  valkey-bench:
+    image: valkey/valkey:8
     profiles: ["bench"]
     entrypoint: ["sleep", "infinity"]
     cpus: ${CLIENT_CPUS:-3}

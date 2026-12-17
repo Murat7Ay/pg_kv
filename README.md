@@ -575,16 +575,30 @@ The suite has six parts. The sixth is the **`#[pg_test]` tests** (`src/tests.rs`
 ## Benchmark
 
 ```bash
-./bench/run.sh            # pg_kv vs UNLOGGED table vs Redis, results in bench/results/
+./bench/run.sh            # pg_kv vs UNLOGGED table vs Redis vs Valkey, results in bench/results/
 SERVER_CPUS=2 CLIENT_CPUS=2 ROUNDS=5 ./bench/run.sh
+./bench/regress.sh        # this tree vs v0.1.0 (BASELINE=<ref>) on the same machine
+SOAK_SECONDS=1800 ./test/soak.sh
 ```
 
 How the benchmark is set up:
 - Each server gets the same CPU quota (`SERVER_CPUS`).
-- The clients (`pgbench`, `redis-benchmark`) run in separate containers with `CLIENT_CPUS` and connect over the network.
+- The clients (`pgbench`, `redis-benchmark`, `valkey-benchmark`) run in separate containers with `CLIENT_CPUS` and connect over the network.
 - Only one server is under load at a time.
+- Operations: SET, GET, INCR and ZADD on every store, PFADD on pg_kv, Redis and Valkey. The UNLOGGED-table versions are an upsert, a primary-key lookup, an upsert with `RETURNING` and an upsert into a table with a score index.
+- Throughput is the median of `ROUNDS` interleaved rounds. Latency is reported as p50 and p99: pgbench logs a sample of its transactions (`LATENCY_SAMPLE`, default 10 %), and redis-benchmark / valkey-benchmark report their own percentiles.
 
-The **Benchmark** workflow (`.github/workflows/bench.yml`, started by hand) runs the same script on a Linux GitHub runner. That avoids the Docker Desktop networking that made the Redis numbers below inconclusive. It writes the report to the job summary.
+**Regression check** (`bench/regress.sh`): builds pg_kv from an earlier release (`BASELINE`, default `v0.1.0`) and runs it next to the current tree, with the same settings and CPU quota. The two servers alternate within every round. It reports throughput, p99 latency and server-side cost per operation for both, and flags any operation more than `REGRESSION_PCT` (10) % worse.
+
+**Soak test** (`test/soak.sh`): the full mixed stress workload (every data type, 32 clients) for `SOAK_SECONDS` (default 1800), with `kv.verify()` every 5 s. It fails if:
+- any transaction or `kv.verify()` fails;
+- a one-minute interval falls below half the median throughput;
+- backend private memory (`RssAnon` of the postgres processes) grows by more than 64 MB after a five-minute warm-up;
+- `kv.flush()` afterwards does not return every slot, pool element and region block.
+
+The report includes p50 to p99.9 latency over a 1 % sample of all transactions, and a `kv.stats()` sample every minute.
+
+The **Benchmark** workflow (`.github/workflows/bench.yml`, started by hand) runs all three on Linux GitHub runners: the benchmark and regression check on one, the soak test on another. That avoids the Docker Desktop networking that made the Redis numbers below inconclusive. The reports go to the job summaries.
 
 ## Benchmark results (spike, 2026-10-19)
 
@@ -630,11 +644,10 @@ pg_kv used the same 108 MB of preallocated shared memory before, during and afte
 
 - **Fixed-size slots waste memory** on small values. 200k entries × (128 B key + 256 B value) uses 108 MB. Variable-size storage (slab classes) is planned after v1.0.
 - **UTF-8 only.** The keyspace is shared by every database of the cluster and stores text as UTF-8 bytes. A key, value, member or token that is not valid UTF-8 (possible only in a `SQL_ASCII` or other non-UTF-8 database) is refused before anything is stored, with SQLSTATE `XX000` raised by pgrx while decoding the argument. Valid UTF-8 bytes written from a non-UTF-8 database are stored unchanged and read back as UTF-8.
-- **Values are text only.** `bytea` and `jsonb` overloads are missing.
 - **Requires `shared_preload_libraries`.** A no-preload mode built on PG17's DSM registry is possible.
 - **Tested on PostgreSQL 15, 16, 17 and 18** (CI matrix). PostgreSQL 19 is not covered yet; it changes some shared-memory and index-AM APIs.
 - **One lock for all sorted sets.** Sorted-set writes are serialized; reads run in parallel. Striping the pool per set is the next step if contention shows up.
-- **No benchmarks yet for rate limiting and sorted sets.** These also still need a fair Linux benchmark against Redis.
+- **No benchmark yet for rate limiting.** `bench/run.sh` covers SET, GET, INCR, ZADD and PFADD.
 
 ## License
 
