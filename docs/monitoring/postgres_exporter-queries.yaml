@@ -15,7 +15,7 @@ pg_kv:
            hash_capacity, set_members, set_capacity, memory_used, memory_total,
            hyperloglogs, hyperloglog_capacity, bloom_filters, bloom_filter_capacity,
            cuckoo_filters, cuckoo_filter_capacity, count_min_sketches, count_min_sketch_capacity,
-           topks, topk_capacity
+           topks, topk_capacity, bitmaps, bitmap_capacity
     FROM kv.stats()
   metrics:
     - entries:                 {usage: GAUGE,   description: "Live keys (all kinds)"}
@@ -48,6 +48,8 @@ pg_kv:
     - count_min_sketch_capacity: {usage: GAUGE, description: "Count-Min region size (pg_kv.max_count_min_sketches; 0 = off)"}
     - topks:                   {usage: GAUGE,   description: "Top-K structures in use"}
     - topk_capacity:           {usage: GAUGE,   description: "Top-K region size (pg_kv.max_topk; 0 = off)"}
+    - bitmaps:                 {usage: GAUGE,   description: "bitmaps in use"}
+    - bitmap_capacity:         {usage: GAUGE,   description: "bitmap region size (pg_kv.max_bitmaps; 0 = off)"}
 
 pg_kv_type:
   query: "SELECT kind, keys, elements, memory_bytes FROM kv.stats_by_type()"

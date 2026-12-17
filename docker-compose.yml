@@ -29,6 +29,8 @@ services:
       - -c
       - pg_kv.max_topk=64
       - -c
+      - pg_kv.max_bitmaps=64
+      - -c
       - shared_buffers=1GB
       - -c
       - max_connections=200

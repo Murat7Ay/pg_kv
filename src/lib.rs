@@ -8,6 +8,7 @@
 //! Besides strings and counters, keys can hold token buckets (`kv.rate_limit`)
 //! and sorted sets (`kv.zadd`, `kv.zrank`, ...). See `store.rs` for the layout.
 
+mod bitmap;
 mod bloom;
 mod bucket;
 mod cms;
@@ -37,7 +38,7 @@ use pool::Pool;
 use region::{BlockRef, RegionKind, N_REGIONS};
 use store::{
     as_bytes, clock, is_expired, raise, Geometry, Kv, KvError, Limits, EMPTY, KIND_BUCKET, KIND_HASH, KIND_LOCK,
-    KIND_BLOOM, KIND_BYTES, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_TOPK, KIND_ZSET, LIVE,
+    KIND_BITMAP, KIND_BLOOM, KIND_BYTES, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_JSON, KIND_MAX, KIND_SET, KIND_STRING, KIND_TOPK, KIND_ZSET, LIVE,
 };
 use PgSqlErrorCode::*;
 use zset::ZsetVal;
@@ -69,6 +70,8 @@ static COUNT_MIN_SKETCH_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65536);
 static MAX_TOPK: GucSetting<i32> = GucSetting::<i32>::new(0);
 static TOPK_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65536);
 static MAX_TOPK_ITEM_BYTES: GucSetting<i32> = GucSetting::<i32>::new(64);
+static MAX_BITMAPS: GucSetting<i32> = GucSetting::<i32>::new(0);
+static BITMAP_BYTES: GucSetting<i32> = GucSetting::<i32>::new(131072);
 
 const SHMEM_NAME: &CStr = c"pg_kv";
 const PRELOAD_HINT: &str =
@@ -94,6 +97,8 @@ fn geometry() -> Geometry {
             (MAX_CUCKOO_FILTERS.get(), CUCKOO_FILTER_BYTES.get() as usize),
             (MAX_COUNT_MIN_SKETCHES.get(), COUNT_MIN_SKETCH_BYTES.get() as usize),
             (MAX_TOPK.get(), TOPK_BYTES.get() as usize),
+            // The header sits in front of pg_kv.bitmap_bytes data bytes.
+            (MAX_BITMAPS.get(), BITMAP_BYTES.get() as usize + bitmap::HEADER),
         ],
     })
 }
@@ -698,6 +703,27 @@ fn topk_add_all(key: &str, items: &[(&str, u32)]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Data bytes of every bitmap (`pg_kv.bitmap_bytes`).
+fn bitmap_bytes() -> usize {
+    BITMAP_BYTES.get() as usize
+}
+
+/// A bit offset argument: 22023 when negative.
+fn bit_offset(offset: i64) -> u64 {
+    u64::try_from(offset).unwrap_or_else(|_| {
+        raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: bit offset must not be negative", None)
+    })
+}
+
+/// `kv.bitcount` / `kv.bitpos` unit: true for 'bit', false for 'byte'.
+fn bit_unit(unit: &str) -> bool {
+    match unit.to_ascii_lowercase().as_str() {
+        "byte" => false,
+        "bit" => true,
+        _ => raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: unit must be 'byte' or 'bit'", None),
+    }
+}
+
 /// The SQL name of a value kind, as `kv.stats_by_type()` reports it.
 fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -714,6 +740,7 @@ fn kind_name(kind: u32) -> &'static str {
         KIND_CUCKOO => "cuckoo",
         KIND_CMS => "count_min",
         KIND_TOPK => "topk",
+        KIND_BITMAP => "bitmap",
         _ => "unknown",
     }
 }
@@ -942,6 +969,7 @@ unsafe fn verify_shard(kv: &Kv, shard: u32, acc: &mut Accounting) -> Option<Stri
                 RegionKind::Cuckoo => cuckoo::check(block),
                 RegionKind::CountMin => cms::check(block),
                 RegionKind::Topk => topk::check(block),
+                RegionKind::Bitmap => bitmap::check(block, bitmap_bytes()),
             };
             if let Err(e) = check {
                 return Some(format!("{} in slot {i}: {e}", r.name()));
@@ -1974,6 +2002,80 @@ COMMENT ON FUNCTION kv.get_jsonb(text) IS
         TableIterator::new(row)
     }
 
+    // ---------------------------------------------------------------- Bitmaps
+
+    /// Sets bit `offset` to `value` (0 or 1) and returns the old bit (Redis'
+    /// SETBIT; offset 0 is the most significant bit of the first byte). A
+    /// missing key gets a zeroed bitmap of `pg_kv.bitmap_bytes`. 54000 for an
+    /// offset at or past `pg_kv.bitmap_bytes x 8`, or when every bitmap block
+    /// is in use; 22023 for a negative offset or a value other than 0 or 1.
+    #[pg_extern]
+    fn setbit(key: &str, offset: i64, value: i32) -> i32 {
+        let kv = super::kv();
+        check_region_enabled(&kv, RegionKind::Bitmap);
+        let offset = bit_offset(offset);
+        if value != 0 && value != 1 {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: bit value must be 0 or 1", None);
+        }
+        let bytes = bitmap_bytes();
+        if offset >= bitmap::capacity_bits(bytes) {
+            raise(
+                ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+                format!("pg_kv: bit offset {offset} is past the end of a bitmap ({} bits)", bitmap::capacity_bits(bytes)),
+                Some("Every bitmap holds pg_kv.bitmap_bytes x 8 bits; raise pg_kv.bitmap_bytes (requires a restart)."),
+            );
+        }
+        let init = |b: &mut [u8]| bitmap::init(b);
+        block_write(key, RegionKind::Bitmap, Some(&init), false, |b, _| {
+            Ok(bitmap::setbit(b, bytes, offset, value == 1) as i32)
+        })
+        .unwrap_or(0)
+    }
+
+    /// Bit `offset` (Redis' GETBIT); 0 for a missing key and for an offset
+    /// past the end. 22023 for a negative offset.
+    #[pg_extern]
+    fn getbit(key: &str, offset: i64) -> i32 {
+        let offset = bit_offset(offset);
+        block_read(key, RegionKind::Bitmap, |b| Ok(bitmap::getbit(b, offset) as i32)).unwrap_or(0)
+    }
+
+    /// Set bits from `range_start` to `range_end` inclusive (Redis'
+    /// BITCOUNT): byte positions, or bit positions with `unit` 'bit';
+    /// negative ones count from the end of the bitmap's length (the bytes up
+    /// to the highest one written). 0 for a missing key.
+    #[pg_extern]
+    fn bitcount(
+        key: &str,
+        range_start: default!(i64, 0),
+        range_end: default!(i64, -1),
+        unit: default!(&str, "'byte'"),
+    ) -> i64 {
+        let bits = bit_unit(unit);
+        block_read(key, RegionKind::Bitmap, |b| Ok(bitmap::bitcount(b, range_start, range_end, bits) as i64))
+            .unwrap_or(0)
+    }
+
+    /// Position of the first bit equal to `bit` (0 or 1) in the range (Redis'
+    /// BITPOS, same range rules as `kv.bitcount`), or -1. Looking for a 0
+    /// without `range_end` in a range of all ones answers the first position
+    /// past it, as Redis does. A missing key answers 0 for a 0 and -1 for a 1.
+    #[pg_extern]
+    fn bitpos(
+        key: &str,
+        bit: i32,
+        range_start: default!(i64, 0),
+        range_end: default!(Option<i64>, "NULL"),
+        unit: default!(&str, "'byte'"),
+    ) -> i64 {
+        if bit != 0 && bit != 1 {
+            raise(ERRCODE_INVALID_PARAMETER_VALUE, "pg_kv: bit must be 0 or 1", None);
+        }
+        let bits = bit_unit(unit);
+        block_read(key, RegionKind::Bitmap, |b| Ok(bitmap::bitpos(b, bit == 1, range_start, range_end, bits)))
+            .unwrap_or(if bit == 0 { 0 } else { -1 })
+    }
+
     // ----------------------------------------------------------- maintenance
 
     /// True when pg_kv was loaded through shared_preload_libraries, i.e. its
@@ -2199,6 +2301,8 @@ $$;
             name!(count_min_sketch_capacity, i64),
             name!(topks, i64),
             name!(topk_capacity, i64),
+            name!(bitmaps, i64),
+            name!(bitmap_capacity, i64),
         ),
     > {
         let kv = super::kv();
@@ -2214,6 +2318,8 @@ $$;
             kv.region(RegionKind::CountMin).g.blocks as i64,
             blocks[RegionKind::Topk.index()],
             kv.region(RegionKind::Topk).g.blocks as i64,
+            blocks[RegionKind::Bitmap.index()],
+            kv.region(RegionKind::Bitmap).g.blocks as i64,
         ))
     }
 
@@ -2252,7 +2358,9 @@ CREATE FUNCTION kv.stats() RETURNS TABLE (
   count_min_sketches bigint,
   count_min_sketch_capacity bigint,
   topks bigint,
-  topk_capacity bigint
+  topk_capacity bigint,
+  bitmaps bigint,
+  bitmap_capacity bigint
 ) LANGUAGE sql VOLATILE PARALLEL UNSAFE
   BEGIN ATOMIC SELECT * FROM kv._stats_base() b, kv._stats_regions() r; END;
 COMMENT ON FUNCTION kv.stats() IS
@@ -2589,6 +2697,22 @@ pub extern "C-unwind" fn _PG_init() {
         4096,
     );
     define_int(
+        c"pg_kv.max_bitmaps",
+        c"Number of bitmaps (kv.setbit) the server can hold (0 disables them).",
+        c"Each takes a preallocated block of pg_kv.bitmap_bytes plus a 16-byte header; creating one fails with 54000 when all are in use.",
+        &MAX_BITMAPS,
+        0,
+        1 << 20,
+    );
+    define_int(
+        c"pg_kv.bitmap_bytes",
+        c"Size of every bitmap in bytes: it holds pg_kv.bitmap_bytes x 8 bits.",
+        c"kv.setbit at an offset at or past that fails with 54000; kv.getbit there returns 0.",
+        &BITMAP_BYTES,
+        1,
+        1 << 26,
+    );
+    define_int(
         c"pg_kv.lock_shard_percent",
         c"Share of each shard's capacity that locks (kv.lock) may take, in percent.",
         c"Locks are never evicted; the rest of the shard stays evictable, so ordinary writes never fail because of locks.",
@@ -2642,6 +2766,8 @@ pub mod pg_test {
             "pg_kv.max_topk=4",
             "pg_kv.topk_bytes=8192",
             "pg_kv.max_topk_item_bytes=16",
+            "pg_kv.max_bitmaps=4",
+            "pg_kv.bitmap_bytes=100",
             "pg_kv.sweep_interval_ms=3600000",
         ]
     }

@@ -993,3 +993,87 @@ fn topk_heavy_hitters_and_region_exhaustion() {
     yes("SELECT kv.del('tu:h')");
     assert_eq!(topk_used(), base);
 }
+
+fn bitmaps_used() -> i64 {
+    one::<i64>("SELECT bitmaps FROM kv.stats()").unwrap_or(-1)
+}
+
+#[pg_test]
+fn bitmap_basics_and_errors() {
+    let base = bitmaps_used();
+    // 100-byte bitmaps here: offsets 0..799.
+    assert_eq!(one::<i32>("SELECT kv.setbit('tbm:a', 7, 1)"), Some(0));
+    assert_eq!(one::<i32>("SELECT kv.setbit('tbm:a', 7, 1)"), Some(1));
+    assert_eq!(one::<i32>("SELECT kv.getbit('tbm:a', 7)"), Some(1));
+    assert_eq!(one::<i32>("SELECT kv.getbit('tbm:a', 6)"), Some(0));
+    assert_eq!(one::<i32>("SELECT kv.setbit('tbm:a', 799, 1)"), Some(0));
+    raises("kv.setbit('tbm:a', 800, 1)", "program_limit_exceeded");
+    raises("kv.setbit('tbm:new', 800, 0)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tbm:new')"), Some(-2));
+    assert_eq!(one::<i32>("SELECT kv.getbit('tbm:a', 800)"), Some(0));
+    assert_eq!(one::<i32>("SELECT kv.getbit('tbm:a', 1000000000)"), Some(0));
+    raises("kv.setbit('tbm:a', -1, 1)", "invalid_parameter_value");
+    raises("kv.getbit('tbm:a', -1)", "invalid_parameter_value");
+    raises("kv.setbit('tbm:a', 1, 2)", "invalid_parameter_value");
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbm:a')"), Some(2));
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbm:a', 0, 0)"), Some(1));
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbm:a', -1)"), Some(1));
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbm:a', 0, 6, 'bit')"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbm:a', 0, 7, 'BIT')"), Some(1));
+    raises("kv.bitcount('tbm:a', 0, 7, 'word')", "invalid_parameter_value");
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:a', 1)"), Some(7));
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:a', 1, 1)"), Some(799));
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:a', 0)"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:a', 1, 8, 798, 'bit')"), Some(-1));
+    raises("kv.bitpos('tbm:a', 2)", "invalid_parameter_value");
+    // Missing keys: 0 bits; BITPOS answers 0 for a 0 and -1 for a 1, as Redis does.
+    assert_eq!(one::<i32>("SELECT kv.getbit('tbm:missing', 3)"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbm:missing')"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:missing', 0)"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:missing', 1)"), Some(-1));
+    assert_eq!(one::<i64>("SELECT kv.ttl('tbm:missing')"), Some(-2));
+    // All ones: a 0 is found just past the end, but not within an explicit end.
+    Spi::run("SELECT kv.setbit('tbm:ones', i, 1) FROM generate_series(0, 15) i").unwrap();
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:ones', 0)"), Some(16));
+    assert_eq!(one::<i64>("SELECT kv.bitpos('tbm:ones', 0, 0, -1)"), Some(-1));
+    verify();
+
+    Spi::run("SELECT kv.set('tbm:str', 'v')").unwrap();
+    raises("kv.setbit('tbm:str', 1, 1)", "wrong_object_type");
+    raises("kv.getbit('tbm:str', 1)", "wrong_object_type");
+    raises("kv.bitcount('tbm:str')", "wrong_object_type");
+    raises("kv.get('tbm:a')", "wrong_object_type");
+    raises("kv.topk_query('tbm:a', 'x')", "wrong_object_type");
+    assert_eq!(bitmaps_used(), base + 2);
+    for k in ["tbm:a", "tbm:ones", "tbm:str"] {
+        yes(&format!("SELECT kv.del('{k}')"));
+    }
+    assert_eq!(bitmaps_used(), base);
+    verify();
+}
+
+#[pg_test]
+fn bitmap_region_exhaustion_and_reclamation() {
+    let base = bitmaps_used();
+    let free = 4 - base;
+    Spi::run(&format!("SELECT kv.setbit('tbn:' || i, i, 1) FROM generate_series(1, {free}) i")).unwrap();
+    raises("kv.setbit('tbn:new', 1, 1)", "program_limit_exceeded");
+    assert_eq!(one::<i64>("SELECT kv.ttl('tbn:new')"), Some(-2));
+    assert_eq!(
+        one::<i64>(&format!("SELECT count(*) FROM generate_series(1, {free}) i WHERE kv.getbit('tbn:' || i, i) = 1")),
+        Some(free),
+        "no live bitmap was evicted or overwritten"
+    );
+    Spi::run("SELECT kv.set('tbn:1', 'plain')").unwrap();
+    assert_eq!(one::<i32>("SELECT kv.setbit('tbn:new', 5, 1)"), Some(0));
+    yes("SELECT kv.expire('tbn:new', interval '1 millisecond')");
+    Spi::run("SELECT pg_sleep(0.01)").unwrap();
+    assert_eq!(one::<i32>("SELECT kv.getbit('tbn:new', 5)"), Some(0));
+    assert_eq!(one::<i32>("SELECT kv.setbit('tbn:new', 6, 1)"), Some(0));
+    assert_eq!(one::<i64>("SELECT kv.bitcount('tbn:new')"), Some(1), "a reused block starts zeroed");
+    assert_eq!(bitmaps_used(), 4);
+    verify();
+    Spi::run(&format!("SELECT kv.del('tbn:' || i) FROM generate_series(1, {free}) i")).unwrap();
+    yes("SELECT kv.del('tbn:new')");
+    assert_eq!(bitmaps_used(), base);
+}

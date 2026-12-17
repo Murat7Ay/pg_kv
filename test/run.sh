@@ -41,10 +41,11 @@ step "functional: Bloom filters";  psql_in "$PG" -q -f /test/bloom.sql | grep "b
 step "functional: Cuckoo filters"; psql_in "$PG" -q -f /test/cuckoo.sql | grep "cuckoo OK"
 step "functional: Count-Min sketches"; psql_in "$PG" -q -f /test/cms.sql 2>&1 | grep -E 'match the SQL|cms OK'
 step "functional: Top-K";        psql_in "$PG" -q -f /test/topk.sql 2>&1 | grep -E 'match the SQL|topk OK'
+step "functional: bitmaps";      psql_in "$PG" -q -f /test/bitmap.sql 2>&1 | grep -E 'match the SQL|bitmap OK'
 step "functional: statistics";     psql_in "$PG" -q -f /test/stats.sql | grep "stats OK"
 step "functional: conditional set and locks"; psql_in "$PG" -q -f /test/locks.sql | tail -2 | head -1
 
-step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom + Cuckoo + Count-Min + Top-K mixed (32 clients, 20 s), kv.verify() running concurrently"
+step "stress: strings + locks + sorted sets + hashes + sets + bytea/jsonb + HyperLogLog + Bloom + Cuckoo + Count-Min + Top-K + bitmap mixed (32 clients, 20 s), kv.verify() running concurrently"
 # kv.verify() runs throughout: it holds every shard lock at once and cross-checks
 # the element pools against the containers while the writers wait for it.
 psql_in "$PG" -q -f /test/cms_setup.sql -f /test/topk_setup.sql
@@ -56,9 +57,9 @@ psql_in "$PG" -q -f /test/cms_setup.sql -f /test/topk_setup.sql
   echo "concurrent verify runs: $v ok, $f failed"
   [ "$f" = 0 ] && [ "$v" -gt 0 ] ) &
 VERIFIER=$!
-pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 -D blooms=4 -D cuckoos=4 -D sketches=4 -D topks=4 \
+pgbench_in "$PG" -c 32 -j 8 -T 20 -D members=2000 -D fields=2000 -D smembers=2000 -D hlls=8 -D blooms=4 -D cuckoos=4 -D sketches=4 -D topks=4 -D bitmaps=4 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 -f /test/topk_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 -f /test/topk_stress.sql@1 -f /test/bitmap_stress.sql@1 | bench_summary
 wait "$VERIFIER"
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 
@@ -118,6 +119,17 @@ psql_in "$PG" -At -c "SELECT string_agg(l.item || ' ' || l.count || '/' || kv.ge
 psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
 psql_in "$PG" -q -c "SELECT kv.del('tc-k')" -c "SELECT kv.del('tc-t-h' || i) FROM generate_series(1, 5) i" >/dev/null
 
+step "bitmap loses no update under concurrency (32 clients x 1000 bits, one bitmap)"
+psql_in "$PG" -q -c "SELECT kv.del('bt-b')" -c "SELECT kv.del('bt-o-' || i) FROM generate_series(0, 79999) i" >/dev/null
+pgbench_in "$PG" -c 32 -j 8 -t 1000 -f /test/bitmap_concurrency.sql | bench_summary
+read -r set recorded agree < <(psql_in "$PG" -At -F ' ' -c "SELECT kv.bitcount('bt-b'),
+  count(*) FILTER (WHERE kv.get('bt-o-' || i) IS NOT NULL),
+  count(*) FILTER (WHERE (kv.get('bt-o-' || i) IS NOT NULL) = (kv.getbit('bt-b', i) = 1)) FROM generate_series(0, 79999) i")
+echo "bitmap concurrency: $set bits set, $recorded offsets recorded, $agree of 80000 agree"
+[ "$set" = "$recorded" ] && [ "$agree" = 80000 ] || { echo "FAIL: a concurrent bit update was lost"; exit 1; }
+psql_in "$PG" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'"
+psql_in "$PG" -q -c "SELECT kv.del('bt-b')" -c "SELECT kv.del('bt-o-' || i) FROM generate_series(0, 79999) i" >/dev/null
+
 step "rate limit is exact under concurrency (16 clients, 10 s, capacity 1000 per day)"
 psql_in "$PG" -q -c "SELECT kv.del('rl-conc'), kv.del('rl-conc-allowed')" >/dev/null
 pgbench_in "$PG" -c 16 -j 4 -T 10 -f /test/rate_limit_concurrency.sql | bench_summary
@@ -171,12 +183,13 @@ run_server "$SMALL" postgres -c shared_preload_libraries=pg_kv -c pg_kv.max_entr
   -c pg_kv.max_bloom_filters=3 -c pg_kv.bloom_filter_bytes=1024 \
   -c pg_kv.max_cuckoo_filters=3 -c pg_kv.cuckoo_filter_bytes=2048 \
   -c pg_kv.max_count_min_sketches=3 -c pg_kv.count_min_sketch_bytes=1024 \
-  -c pg_kv.max_topk=3 -c pg_kv.topk_bytes=2048 -c pg_kv.sweep_interval_ms=50
+  -c pg_kv.max_topk=3 -c pg_kv.topk_bytes=2048 \
+  -c pg_kv.max_bitmaps=3 -c pg_kv.bitmap_bytes=1000 -c pg_kv.sweep_interval_ms=50
 psql_in "$SMALL" -q -f /test/limits.sql | tail -2 | head -1
 psql_in "$SMALL" -q -f /test/cms_setup.sql -f /test/topk_setup.sql
-pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 -D blooms=2 -D cuckoos=2 -D sketches=2 -D topks=2 \
+pgbench_in "$SMALL" -c 32 -j 8 -T 15 -D members=40 -D fields=12 -D smembers=25 -D hlls=3 -D blooms=2 -D cuckoos=2 -D sketches=2 -D topks=2 -D bitmaps=2 \
   -f /test/stress.sql@1 -f /test/lock_stress.sql@1 -f /test/zset_stress.sql@1 -f /test/hash_stress.sql@1 \
-  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 -f /test/topk_stress.sql@1 | bench_summary
+  -f /test/set_stress.sql@1 -f /test/typed_stress.sql@1 -f /test/hll_stress.sql@1 -f /test/bloom_stress.sql@1 -f /test/cuckoo_stress.sql@1 -f /test/cms_stress.sql@1 -f /test/topk_stress.sql@1 -f /test/bitmap_stress.sql@1 | bench_summary
 psql_in "$SMALL" -At -c "SELECT 'verify: ' || kv.verify() || ' live entries, invariants OK'" \
                      -c "SELECT 'stats: ' || row(s.*)::text FROM kv.stats() s"
 

@@ -28,7 +28,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | 6C Cuckoo filter | `feat/cuckoo-filter` | yes | yes | yes | yes (f92bae4, GitHub Actions run 50137683555) | yes | yes | yes (`main`, 2026-12-17) |
 | 6D Count-Min sketch | `feat/count-min-sketch` | yes | yes | yes | yes (ab374fe, GitHub Actions run 50139595866) | yes | yes | yes (`main`, 2026-12-17) |
 | 6E Top-K | `feat/topk` | yes | yes | yes | yes (1baf225, GitHub Actions run 50141517613) | yes | yes | yes (`main`, 2026-12-17) |
-| 6F Bitmap | — | no (D8 approved) | | | | | | |
+| 6F Bitmap | `feat/bitmap` | yes | yes | yes (PG 16 host build: SQL suite, pgrx 49/49) | pending (GitHub Actions) | yes | yes | no |
 | T1 fuzz, T2 soak/bench | — | no | | | | | | |
 | R release 1.0.0 | — | no | | | | | | |
 

@@ -47,6 +47,14 @@ BEGIN
   BEGIN PERFORM kv.topk_query('d:t', 'x'); RAISE EXCEPTION 'no error';
   EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
   ASSERT kv.ttl('d:t') = -2;
+  ASSERT current_setting('pg_kv.max_bitmaps') = '0' AND (SELECT bitmap_capacity = 0 FROM kv.stats());
+  BEGIN PERFORM kv.setbit('d:bm', 0, 1); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.getbit('d:bm', 0); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  BEGIN PERFORM kv.bitcount('d:bm'); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+  ASSERT kv.ttl('d:bm') = -2;
   ASSERT current_setting('pg_kv.max_hash_fields') = '50000' AND current_setting('pg_kv.max_set_members') = '100000';
   ASSERT kv.hset('d:hash', 'f', 'v') AND kv.sadd('d:set', 'm');
   PERFORM kv.del('d:hash'), kv.del('d:set');

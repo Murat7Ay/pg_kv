@@ -18,7 +18,7 @@ use crate::list::{self, LNode, ListVal};
 use crate::region::{BlockRef, Region, RegionGeom, RegionKind, N_REGIONS};
 use crate::zset::ZNode;
 
-pub const MAGIC: u64 = 0x7067_6b76_0000_000a;
+pub const MAGIC: u64 = 0x7067_6b76_0000_000b;
 /// Live entries inspected per eviction (sampled LRU, like Redis' maxmemory-samples).
 const EVICTION_SAMPLES: usize = 16;
 /// Slots the sweeper scans per shard-lock acquisition, so a sweep never holds a
@@ -57,7 +57,9 @@ pub const KIND_CUCKOO: u32 = 10;
 pub const KIND_CMS: u32 = 11;
 /// A Top-K (`kv.topk_add`): a `BlockRef` into the Top-K region.
 pub const KIND_TOPK: u32 = 12;
-pub const KIND_MAX: u32 = KIND_TOPK;
+/// A bitmap (`kv.setbit`): a `BlockRef` into the Bitmap region.
+pub const KIND_BITMAP: u32 = 13;
+pub const KIND_MAX: u32 = KIND_BITMAP;
 
 #[repr(C)]
 pub struct Header {

@@ -310,4 +310,26 @@ BEGIN
   ASSERT (SELECT topks FROM kv.stats()) = 0, 'flush frees every block';
 END $$;
 
+-- Bitmap region (pg_kv.max_bitmaps = 3, 1000-byte bitmaps: offsets 0..7999):
+-- a full region refuses new bitmaps, nothing is evicted, an offset past the
+-- end is 54000 on set and 0 on get.
+DO $$
+BEGIN
+  PERFORM kv.flush();
+  BEGIN PERFORM kv.setbit('B0', 8000, 1); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  FOR i IN 1..3 LOOP PERFORM kv.setbit('B' || i, 7999 - i, 1); END LOOP;
+  ASSERT (SELECT bitmaps = 3 AND bitmap_capacity = 3 FROM kv.stats());
+  BEGIN PERFORM kv.setbit('B4', 0, 1); RAISE EXCEPTION 'no error';
+  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+  ASSERT kv.ttl('B4') = -2 AND kv.ttl('B0') = -2, 'nothing was created';
+  FOR i IN 1..3 LOOP ASSERT kv.getbit('B' || i, 7999 - i) = 1, 'no live bitmap was evicted'; END LOOP;
+  ASSERT kv.getbit('B1', 8000) = 0;
+  PERFORM kv.del('B3');
+  ASSERT kv.setbit('B4', 0, 1) = 0 AND kv.bitcount('B4') = 1, 'a freed block is reused, zeroed';
+  PERFORM kv.verify();
+  PERFORM kv.flush();
+  ASSERT (SELECT bitmaps FROM kv.stats()) = 0, 'flush frees every block';
+END $$;
+
 SELECT 'limits OK' AS result;

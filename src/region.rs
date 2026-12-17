@@ -17,7 +17,7 @@
 use std::mem::size_of;
 use std::ptr;
 
-use crate::store::{align_up, KIND_BLOOM, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_TOPK};
+use crate::store::{align_up, KIND_BITMAP, KIND_BLOOM, KIND_CMS, KIND_CUCKOO, KIND_HLL, KIND_TOPK};
 
 /// The structure types that live in regions, in tranche-lock order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,12 +27,20 @@ pub enum RegionKind {
     Cuckoo = 2,
     CountMin = 3,
     Topk = 4,
+    Bitmap = 5,
 }
 
-pub const N_REGIONS: usize = 5;
+pub const N_REGIONS: usize = 6;
 
 impl RegionKind {
-    pub const ALL: [RegionKind; N_REGIONS] = [RegionKind::Hll, RegionKind::Bloom, RegionKind::Cuckoo, RegionKind::CountMin, RegionKind::Topk];
+    pub const ALL: [RegionKind; N_REGIONS] = [
+        RegionKind::Hll,
+        RegionKind::Bloom,
+        RegionKind::Cuckoo,
+        RegionKind::CountMin,
+        RegionKind::Topk,
+        RegionKind::Bitmap,
+    ];
 
     pub fn index(self) -> usize {
         self as usize
@@ -46,6 +54,7 @@ impl RegionKind {
             RegionKind::Cuckoo => KIND_CUCKOO,
             RegionKind::CountMin => KIND_CMS,
             RegionKind::Topk => KIND_TOPK,
+            RegionKind::Bitmap => KIND_BITMAP,
         }
     }
 
@@ -62,6 +71,7 @@ impl RegionKind {
             RegionKind::Cuckoo => "Cuckoo filter",
             RegionKind::CountMin => "Count-Min sketch",
             RegionKind::Topk => "Top-K",
+            RegionKind::Bitmap => "bitmap",
         }
     }
 
@@ -73,6 +83,7 @@ impl RegionKind {
             RegionKind::Cuckoo => "pg_kv.max_cuckoo_filters",
             RegionKind::CountMin => "pg_kv.max_count_min_sketches",
             RegionKind::Topk => "pg_kv.max_topk",
+            RegionKind::Bitmap => "pg_kv.max_bitmaps",
         }
     }
 }
