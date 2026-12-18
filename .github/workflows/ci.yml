@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [15, 16, 17, 18]
+        pg: [15, 16, 17, 18, 19]
     env:
       PG_MAJOR: ${{ matrix.pg }}
       SERVER_CPUS: 2
@@ -95,8 +95,11 @@ jobs:
           cache-from: |
             type=gha,scope=toolchain
             type=gha,scope=pg${{ matrix.pg }}
-      # The previous release, for the upgrade test (test/upgrade.sh).
+      # The previous release, for the upgrade test (test/upgrade.sh). 0.1.0
+      # supports PostgreSQL 15-18 only; on 19 test/upgrade.sh reports the test
+      # as not applicable.
       - name: Build pg_kv v0.1.0 for PostgreSQL ${{ matrix.pg }}
+        if: matrix.pg <= 18
         uses: docker/build-push-action@v7
         with:
           context: https://github.com/${{ github.repository }}.git#v0.1.0

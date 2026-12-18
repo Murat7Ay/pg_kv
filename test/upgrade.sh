@@ -24,10 +24,17 @@ OLD=${PG_KV_BASELINE_IMAGE:-pg_kv-baseline:$PG_MAJOR}
 C=pgkv-upgrade
 VOL=pgkv-upgrade-data
 OUT=$(mktemp -d)
+# Majors the previous release was built for (its Cargo.toml features).
+FROM_MAJORS=${UPGRADE_FROM_MAJORS:-15 16 17 18}
 
 step() { printf '\n== %s\n' "$*"; }
 psql_in() { docker exec -i "$C" psql -U postgres -X -v ON_ERROR_STOP=1 "$@"; }
 cleanup() { docker rm -f "$C" >/dev/null 2>&1 || true; docker volume rm -f "$VOL" >/dev/null 2>&1 || true; rm -rf "$OUT"; }
+case " $FROM_MAJORS " in
+  *" $PG_MAJOR "*) ;;
+  *) step "not applicable: $FROM_REF does not support PostgreSQL $PG_MAJOR (only $FROM_MAJORS), so there is nothing to upgrade from"
+     rm -rf "$OUT"; echo "upgrade test: SKIPPED"; exit 0 ;;
+esac
 cleanup; trap cleanup EXIT
 OUT=$(mktemp -d)
 

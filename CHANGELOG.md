@@ -1,17 +1,18 @@
 # Changelog
 
-## v1.0.0 (2026-12-17)
+## v1.0.0 (2026-12-18)
 
 Upgrading from 0.1.0 needs a restart, which empties the cache, and `ALTER EXTENSION pg_kv UPDATE` in every database that has the extension. Views over `kv.stats()` must be dropped first. Read [docs/MIGRATION.md](docs/MIGRATION.md) and its mandatory warnings before upgrading.
 
 ### Upgrade
 
 - `pg_kv--0.1.0--1.0.0.sql`: creates the new functions, recreates `kv.stats()` with its new columns (the 0.1.0 columns keep their names and order) and keeps the 0.1.0 privileges. There is no downgrade script.
-- `test/upgrade.sh`, in CI on PostgreSQL 15-18, upgrades a 0.1.0 data directory with the 1.0.0 image. It checks that the update is refused while a view depends on `kv.stats()`, that privileges are kept, that no downgrade path exists and that the functional suites pass afterwards. Every updated database's catalog must equal a fresh 1.0.0 install's.
+- `test/upgrade.sh`, in CI on PostgreSQL 15-18 (the majors 0.1.0 was built for), upgrades a 0.1.0 data directory with the 1.0.0 image. It checks that the update is refused while a view depends on `kv.stats()`, that privileges are kept, that no downgrade path exists and that the functional suites pass afterwards. Every updated database's catalog must equal a fresh 1.0.0 install's.
 - With default settings shared memory grows from 71 MB to 99 MB (hash and set pools, on by default).
 
 ### Added
 
+- PostgreSQL 19 support (`pg19` feature, CI matrix 15-19). pgrx 0.19.3 to 0.19.5, the first release built against PostgreSQL 19.0 rather than 19beta4; no source change was needed.
 - Hashes: `kv.hset`, `kv.hget`, `kv.hdel`, `kv.hgetall`, `kv.hincrby`, `kv.hlen`, `kv.hexists`. Fields come from a preallocated pool, `pg_kv.max_hash_fields` (default 50 000), with names up to `pg_kv.max_hash_field_bytes` (64) and values up to `pg_kv.max_hash_value_bytes` (256). A full pool fails with `54000` and never evicts. With the defaults, shared memory grows by about 18 MB.
 - Sets: `kv.sadd`, `kv.srem`, `kv.sismember`, `kv.smembers`, `kv.scard`. Members come from a preallocated pool, `pg_kv.max_set_members` (default 100 000) of up to `pg_kv.max_set_member_bytes` (64). A full pool fails with `54000` and never evicts. With the defaults, shared memory grows by about 10 MB.
 - Binary and JSON values: `kv.set_bytea(key, bytea, ttl)` / `kv.get_bytea(key)` (binary-safe) and `kv.set_jsonb(key, jsonb, ttl)` / `kv.get_jsonb(key)` (stored as canonical jsonb text, so jsonb semantics are kept exactly). They are separate kinds: `kv.get` on them, or `kv.get_bytea` on text, raises `WRONGTYPE`. `kv.set` and `kv.get` are unchanged.

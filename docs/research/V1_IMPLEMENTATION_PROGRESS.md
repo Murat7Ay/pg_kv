@@ -33,6 +33,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | T2 soak/bench | `feat/soak-bench` | yes | yes | yes (soak 90 s on PG 16 host build) | yes (73c39ef: CI run 50149822856, Benchmark run 50149819393) | yes | yes | yes (`main`, 2026-12-17) |
 | M migration guide | `release/1.0.0` | yes | — | — | — | yes | yes | yes (`main`, 2026-12-17) |
 | R release 1.0.0 | `release/1.0.0` | yes | yes | yes (PG 16 host: 0.1.0 to 1.0.0 upgrade, catalogs equal a fresh install, functional suites on the updated database) | yes (04e66bd, GitHub Actions run 50151565282; rebased tree identical outside docs) | yes | yes | yes (`main`, 2026-12-17; tag `v1.0.0` not pushed: the session proxy refuses tag pushes) |
+| P19 PostgreSQL 19 | `feat/pg19` | yes | pending (GitHub Actions) | yes (type-check against pgrx's PG 19.0 bindings, 0 warnings) | pending (GitHub Actions) | yes | yes | no |
 
 ## Decisions
 

@@ -13,7 +13,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-RUN cargo install cargo-pgrx --version 0.19.3 --locked
+RUN cargo install cargo-pgrx --version 0.19.5 --locked
 
 # Server headers (and, for the pgrx-test target, server binaries) for this major.
 FROM toolchain AS pgdev

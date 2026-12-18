@@ -978,9 +978,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa01ba6f6cb025576dc2bd70efae13c002d3b9cce5848b647e3158f33dbf32bb"
+checksum = "3b17b5d5372256a255ff832b67de16666b7507d85fc1ce6834786497270fe427"
 dependencies = [
  "bitflags",
  "bitvec",
@@ -999,9 +999,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-bindgen"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cb0a17d1f7bf2b7a2b092406f8da4e17387dd00bd46b97a968812fafe87d559"
+checksum = "f253fced2cb30579ae966d77760a29d841ccda33c66b20f683cd5c0d01082978"
 dependencies = [
  "bindgen",
  "cc",
@@ -1018,9 +1018,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-macros"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24553d1425c86ec32e92a20fbbe1a6801a7fec576d7b4ef5d195eac9e9f56185"
+checksum = "bd3b3c81d20ead22c8997e3dd0f59b62052b5f562f4b21a68322947dd98e01be"
 dependencies = [
  "pgrx-sql-entity-graph",
  "proc-macro2",
@@ -1030,9 +1030,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-pg-config"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b395987287a18ffed9fbae0962fb46638a5ec1354c0708e33d4d838e835ef4b0"
+checksum = "5e84b6d07f244c0a100e1d7254cb531f1b5f37bdd19e7d8c3a5eced73033d193"
 dependencies = [
  "cargo_toml",
  "codepage",
@@ -1050,9 +1050,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-pg-sys"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "817591f28d35756646a446b16117e0f150bfe7e747362798c5b48c0010175651"
+checksum = "bc8343bc965def552c1cd6c24265d6e5e0f2ea1200f63d9c501974b47a551d6a"
 dependencies = [
  "cee-scape",
  "libc",
@@ -1064,9 +1064,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-sql-entity-graph"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "669e675ea6945d5d43709fce83813aa04c4e345bb405ac1a4f69bb94d4bb08a5"
+checksum = "b4e5840c518c57ca5cb279cd0ba803a58165cbfb4bd3f5c9c5e677951c4c08f7"
 dependencies = [
  "convert_case",
  "eyre",
@@ -1080,9 +1080,9 @@ dependencies = [
 
 [[package]]
 name = "pgrx-tests"
-version = "0.19.3"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc85344f8a014cd33c952ebf1629fd04380844afc151812ee8a45214b2bb910"
+checksum = "0fc805dbff0fb472140726bd8f38210e466f63b532c25ba45745737409947b24"
 dependencies = [
  "clap-cargo",
  "eyre",
