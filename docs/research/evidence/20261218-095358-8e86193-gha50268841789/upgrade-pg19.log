@@ -1,0 +1,100 @@
+##[group]Run ./test/upgrade.sh
+[36;1m./test/upgrade.sh[0m
+shell: /usr/bin/bash -e {0}
+env:
+  PG_MAJOR: 19
+  SERVER_CPUS: 2
+  CLIENT_CPUS: 2
+##[endgroup]
+
+== not applicable: v0.1.0 does not support PostgreSQL 19 (only 15 16 17 18), so there is nothing to upgrade from
+upgrade test: SKIPPED
+Post job cleanup.
+##[group]Generating build summary
+exporting build record to /home/runner/work/_temp/docker-actions-toolkit-LDf8ra/export
+[command]/usr/bin/docker buildx history export --builder builder-b7590df1-ef25-4b68-b7c2-004ccd2854b4 --output /home/runner/work/_temp/docker-actions-toolkit-LDf8ra/export/Murat7Ay~pg_kv~4NUX34.dockerbuild 4nux34i4jsdnci9nxtkvs6k99 --finalize
+Build record written to /home/runner/work/_temp/docker-actions-toolkit-LDf8ra/export/Murat7Ay~pg_kv~4NUX34.dockerbuild (40.15 KB)
+Uploading Murat7Ay~pg_kv~4NUX34.dockerbuild as an artifact
+Artifact name is valid!
+Root directory input is valid!
+Uploading artifact: Murat7Ay~pg_kv~4NUX34.dockerbuild
+Beginning upload of artifact content to blob storage
+Uploaded bytes 41109
+Finished uploading artifact content to blob storage!
+SHA256 digest of uploaded artifact is 5252365ad1a24e7845f916107ab75cb407ef47ca05b69e4175f12a6a4a5d2f94
+Finalizing artifact upload
+Artifact Murat7Ay~pg_kv~4NUX34.dockerbuild successfully finalized. Artifact ID 17215092009
+Artifact download URL: https://github.com/Murat7Ay/pg_kv/actions/runs/50268841789/artifacts/17215092009
+Writing summary
+##[endgroup]
+##[group]Removing temp folder /home/runner/work/_temp/docker-actions-toolkit-dqpcwy
+##[endgroup]
+##[group]Post cache
+State not set
+##[endgroup]
+Post job cleanup.
+##[group]Generating build summary
+exporting build record to /home/runner/work/_temp/docker-actions-toolkit-Iq5Gt6/export
+[command]/usr/bin/docker buildx history export --builder builder-b7590df1-ef25-4b68-b7c2-004ccd2854b4 --output /home/runner/work/_temp/docker-actions-toolkit-Iq5Gt6/export/Murat7Ay~pg_kv~LOE196.dockerbuild loe196mxg2gz43tbibp77ysnu --finalize
+Build record written to /home/runner/work/_temp/docker-actions-toolkit-Iq5Gt6/export/Murat7Ay~pg_kv~LOE196.dockerbuild (78.39 KB)
+Uploading Murat7Ay~pg_kv~LOE196.dockerbuild as an artifact
+Artifact name is valid!
+Root directory input is valid!
+Uploading artifact: Murat7Ay~pg_kv~LOE196.dockerbuild
+Beginning upload of artifact content to blob storage
+Uploaded bytes 80275
+Finished uploading artifact content to blob storage!
+SHA256 digest of uploaded artifact is 4dd9f8aa94c56b674ef76e0a447c4344721c644c39640cd4981396418b91a129
+Finalizing artifact upload
+Artifact Murat7Ay~pg_kv~LOE196.dockerbuild successfully finalized. Artifact ID 17213799195
+Artifact download URL: https://github.com/Murat7Ay/pg_kv/actions/runs/50268841789/artifacts/17213799195
+Writing summary
+##[endgroup]
+##[group]Removing temp folder /home/runner/work/_temp/docker-actions-toolkit-eyH7v6
+##[endgroup]
+##[group]Post cache
+State not set
+##[endgroup]
+Post job cleanup.
+##[group]Removing builder
+[command]/usr/bin/docker buildx rm builder-b7590df1-ef25-4b68-b7c2-004ccd2854b4
+builder-b7590df1-ef25-4b68-b7c2-004ccd2854b4 removed
+##[endgroup]
+##[group]Cleaning up certificates
+##[endgroup]
+##[group]Post cache
+State not set
+##[endgroup]
+Post job cleanup.
+[command]/usr/bin/git version
+git version 2.56.1
+Temporarily overriding HOME='/home/runner/work/_temp/0dfa8c1d-2986-4088-b3f1-8bb3d5a7c7e1' before making global git config changes
+Adding repository directory to the temporary git global config as a safe directory
+[command]/usr/bin/git config --global --add safe.directory /home/runner/work/pg_kv/pg_kv
+Removing SSH command configuration
+[command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+Removing HTTP extra header
+[command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+Removing includeIf entries pointing to credentials config files
+[command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+includeif.gitdir:/home/runner/work/pg_kv/pg_kv/.git.path
+includeif.gitdir:/home/runner/work/pg_kv/pg_kv/.git/worktrees/*.path
+includeif.gitdir:/github/workspace/.git.path
+includeif.gitdir:/github/workspace/.git/worktrees/*.path
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/pg_kv/pg_kv/.git.path
+/home/runner/work/_temp/git-credentials-a0f2ae03-eabe-4c1b-bb7a-163befb42412.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/pg_kv/pg_kv/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-a0f2ae03\-eabe\-4c1b\-bb7a\-163befb42412\.config
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/pg_kv/pg_kv/.git/worktrees/*.path
+/home/runner/work/_temp/git-credentials-a0f2ae03-eabe-4c1b-bb7a-163befb42412.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/pg_kv/pg_kv/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-a0f2ae03\-eabe\-4c1b\-bb7a\-163befb42412\.config
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+/github/runner_temp/git-credentials-a0f2ae03-eabe-4c1b-bb7a-163befb42412.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-a0f2ae03\-eabe\-4c1b\-bb7a\-163befb42412\.config
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+/github/runner_temp/git-credentials-a0f2ae03-eabe-4c1b-bb7a-163befb42412.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-a0f2ae03\-eabe\-4c1b\-bb7a\-163befb42412\.config
+[command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+Removing credentials config '/home/runner/work/_temp/git-credentials-a0f2ae03-eabe-4c1b-bb7a-163befb42412.config'
+Cleaning up orphan processes

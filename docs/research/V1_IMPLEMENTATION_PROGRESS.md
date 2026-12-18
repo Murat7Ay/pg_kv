@@ -33,7 +33,7 @@ a separate fact; a later column is never ticked unless the earlier ones are.
 | T2 soak/bench | `feat/soak-bench` | yes | yes | yes (soak 90 s on PG 16 host build) | yes (73c39ef: CI run 50149822856, Benchmark run 50149819393) | yes | yes | yes (`main`, 2026-12-17) |
 | M migration guide | `release/1.0.0` | yes | — | — | — | yes | yes | yes (`main`, 2026-12-17) |
 | R release 1.0.0 | `release/1.0.0` | yes | yes | yes (PG 16 host: 0.1.0 to 1.0.0 upgrade, catalogs equal a fresh install, functional suites on the updated database) | yes (04e66bd, GitHub Actions run 50151565282; rebased tree identical outside docs) | yes | yes | yes (`main`, 2026-12-17; tag `v1.0.0` not pushed: the session proxy refuses tag pushes) |
-| P19 PostgreSQL 19 | `feat/pg19` | yes | pending (GitHub Actions) | yes (type-check against pgrx's PG 19.0 bindings, 0 warnings) | pending (GitHub Actions) | yes | yes | no |
+| P19 PostgreSQL 19 | `feat/pg19` | yes | yes (0 warnings on 15-19) | yes (pgrx 49/49 and SQL suites on 19.0) | yes (8e86193, GitHub Actions run 50268841789, PG 15-19) | yes | yes | yes (`main`, 2026-12-18) |
 
 ## Decisions
 
@@ -352,6 +352,22 @@ validated ones.
 
 Fuzz job (stable replay + libFuzzer 60 s per target): passed.
 
+
+### P19: PostgreSQL 19 (GitHub Actions run 50268841789, commit 8e86193)
+
+Evidence: `docs/research/evidence/20261218-095358-8e86193-gha50268841789/`. pgrx 0.19.3 to 0.19.5 (bindings from
+PostgreSQL 19.0 instead of 19beta4); no source change. PostgreSQL 15-18 rerun with the new
+pgrx: all pass, and the 0.1.0 to 1.0.0 upgrade test passes on each (catalogs equal a fresh
+install, 80 functions). On 19 the upgrade test is not applicable (0.1.0 was never built for
+19) and reports SKIPPED. Fuzz job passed.
+
+| Major | Server | SQL suite | `#[pg_test]` | Concurrent `kv.verify()` (ok / failed) | Lock mutual exclusion | Rate limit exact | Sweeper (entries left) | HLL concurrent = sequential | Bloom concurrent | Cuckoo concurrent | Count-Min concurrent | Top-K concurrent | Bitmap concurrent (bits set = offsets recorded) | Build warnings |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 15 | 15.20 | pass | 49/49 | 19 / 0 | 451 622 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4992 | 3000 / 3000 | 926410 = 926410, 100/100 exact | h1,h2,h3,h4,h5 (t) | 0 |
+| 16 | 16.16 | pass | 49/49 | 21 / 0 | 464 791 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4998 | 3000 / 3000 | 948599 = 948599, 100/100 exact | h1,h2,h3,h4,h5 (t) | 0 |
+| 17 | 17.12 | pass | 49/49 | 20 / 0 | 333 859 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4997 | 3000 / 3000 | 565510 = 565510, 100/100 exact | h1,h2,h3,h4,h5 (t) | 0 |
+| 18 | 18.7 | pass | 49/49 | 20 / 0 | 335 515 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4995 | 3000 / 3000 | 564840 = 564840, 100/100 exact | h1,h2,h3,h4,h5 (t) | 0 |
+| 19 | 19.0 | pass | 49/49 | 20 / 0 | 331 477 / 0 | 1000 | 0 | 4991 = 4991 | 5000 / 4996 | 3000 / 3000 | 562484 = 562484, 100/100 exact | h1,h2,h3,h4,h5 (t) | 0 |
 
 ## Parking note (2026-12-17)
 
