@@ -398,7 +398,8 @@ builder.Services.AddRateLimiter(o => o
 
 | Image | Contents |
 |---|---|
-| `ghcr.io/murat7ay/pg_kv:pg15` … `:pg18` | latest pg_kv on the official `postgres:<major>` image |
+| `ghcr.io/murat7ay/pg_kv:pg15` … `:pg19` | latest pg_kv (1.0.0) on the official `postgres:<major>` image |
+| `ghcr.io/murat7ay/pg_kv:1.0.0-pg15` … `:1.0.0-pg19` | pg_kv 1.0.0, pinned |
 | `ghcr.io/murat7ay/pg_kv:0.1.0-pg15` … `:0.1.0-pg18` | pg_kv 0.1.0, pinned |
 | `ghcr.io/murat7ay/pg_kv:latest` | same as `:pg18` |
 
